@@ -1,13 +1,11 @@
 FROM python:3.11-slim
 
-# Hindari interactive prompt & buffering log Python
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     GRADIO_SERVER_NAME="0.0.0.0" \
     GRADIO_SERVER_PORT=7860
 
-# Install system dependencies (dibutuhkan oleh OpenCV & EasyOCR)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
@@ -17,7 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Buat non-root user (wajib untuk Hugging Face Spaces & keamanan container)
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user \
@@ -25,15 +22,20 @@ ENV HOME=/home/user \
 
 WORKDIR $HOME/app
 
-# Copy requirements terlebih dahulu agar layer cache Docker optimal
-COPY --chown=user requirements.txt .
+# Install CPU-only PyTorch 2.8.0 + torchvision 0.23.0 first, plus gradio
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir \
+        torch==2.8.0 \
+        torchvision==0.23.0 \
+        --index-url https://download.pytorch.org/whl/cpu && \
+    pip install --no-cache-dir "gradio>=5.0.0"
 
-# Copy seluruh project (app.py, inference.py, folder models/, dll.)
+COPY --chown=user requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
 COPY --chown=user . .
 
-# Pre-download model detektor EasyOCR ('en') saat build agar tidak download ulang saat container start
+# Pre-download EasyOCR detector & PARSeq repo so startup doesn't stall
 RUN python -c "import easyocr; easyocr.Reader(['en'], gpu=False, verbose=False)"
 
 EXPOSE 7860
