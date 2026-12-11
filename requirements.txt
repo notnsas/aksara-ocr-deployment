@@ -1,0 +1,26 @@
+# Runtime dependencies for the Aksara Javanese OCR demo Space.
+#
+# gradio is deliberately not pinned here: the Space installs the version declared
+# in README.md (sdk_version), and a second pin only creates conflicts.
+#
+# The PARSeq CRNN backbone is fetched at start-up by
+#     torch.hub.load("baudm/parseq", "crnn", pretrained=False)
+# so the Space needs outbound network access and a writable ~/.cache/torch.
+
+# This Space runs on ZeroGPU, which refuses any torch outside its supported list
+# (2.8.0, 2.9.1, 2.10.0, 2.11.0, 2.12.1, 2.13.0). 2.8.0 + torchvision 0.23.0 is the
+# supported pair the bundled checkpoints load under.
+torch==2.8.0
+torchvision==0.23.0
+
+# baudm/parseq's hubconf declares these two as import-time dependencies, and timm is
+# what the CRNN backbone is actually built from - without them torch.hub.load raises
+# "Missing dependencies: pytorch_lightning, timm".
+timm==1.0.30
+pytorch-lightning==2.6.5
+nltk  # strhub/models/base.py imports edit_distance from it
+
+numpy<2.3
+opencv-python-headless
+Pillow
+easyocr==1.7.2
