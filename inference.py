@@ -120,7 +120,7 @@ def load_model(model_path, vocab_path):
         char_to_idx = json.load(file)
     idx_to_char = {str(index): char for char, index in char_to_idx.items()}
     model = HubCRNN(len(char_to_idx) + 1).to(DEVICE)
-    checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=True)
+    checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
     model.load_state_dict(checkpoint["model_state"])
     model.eval()
     return model, idx_to_char
