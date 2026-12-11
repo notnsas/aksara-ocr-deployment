@@ -2,17 +2,13 @@
 
 Uses the best checkpoint found in training logs: v3.3.1, epoch 17,
 real validation CER = 0.1585 (models/models_v3.3.1/best_aksara_jawa_v3.3.1.pth).
-
-Run it with the deeplearning conda env:
-
-    D:\\anaconda3\\envs\\deeplearning\\python.exe scripts\\app_gradio.py
-
-Then open http://127.0.0.1:7860 and upload an image.
 """
 
 import argparse
+import os
 import sys
 import threading
+import urllib.request
 from pathlib import Path
 
 # Imported before torch on purpose: the ZeroGPU package refuses to initialise once CUDA has
@@ -35,13 +31,17 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
-ROOT = Path(__file__).resolve().parent  # repo root on Hugging Face Spaces
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
 import inference as core  # noqa: E402  (shared model/decode/transliteration helpers)
 
-DEFAULT_MODEL = ROOT / "models" / "models_v3.3.1" / "best_aksara_jawa_v3.3.1.pth"
-DEFAULT_VOCAB = ROOT / "models" / "models_v3.3.1" / "vocab_v3.3.1.json"
+HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"
+MODEL_FILENAME = "best_aksara_jawa_v3.3.1.pth"
+VOCAB_FILENAME = "vocab_v3.3.1.json"
+
+DEFAULT_MODEL = ROOT / "models" / "models_v3.3.1" / MODEL_FILENAME
+DEFAULT_VOCAB = ROOT / "models" / "models_v3.3.1" / VOCAB_FILENAME
 
 # Memory guards: big scans make the EasyOCR detector allocate several GB.
 MAX_SIDE_DEFAULT = 1280
@@ -49,6 +49,32 @@ MAX_REGIONS = 80
 
 LOCK = threading.Lock()
 _STATE = {"models": {}, "reader": None, "reader_key": None}
+
+
+def ensure_hf_assets(model_path: Path, vocab_path: Path):
+    """Download model & vocab from Hugging Face if missing or Git LFS pointer."""
+    assets = [
+        (
+            model_path,
+            f"https://huggingface.co/{HF_REPO_ID}/resolve/main/{MODEL_FILENAME}",
+            10_000,  # LFS pointers are ~130 bytes; real weights are >10 KB
+        ),
+        (
+            vocab_path,
+            f"https://huggingface.co/{HF_REPO_ID}/resolve/main/{VOCAB_FILENAME}",
+            200,
+        ),
+    ]
+    for target_path, url, min_bytes in assets:
+        needs_download = (
+            not target_path.exists()
+            or target_path.stat().st_size < min_bytes
+        )
+        if needs_download:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            print(f"Downloading {target_path.name} from {HF_REPO_ID} ...")
+            urllib.request.urlretrieve(url, target_path)
+            print(f"Saved {target_path} ({target_path.stat().st_size:,} bytes)")
 
 
 def discover_checkpoints():
@@ -64,6 +90,8 @@ def discover_checkpoints():
         key=lambda path: path.stat().st_mtime,
         reverse=True,
     ):
+        if checkpoint.stat().st_size < 10_000:
+            continue
         folder = checkpoint.parent.name
         if folder.startswith(("models_v4", "models_v2")):
             continue
@@ -352,6 +380,7 @@ def build_ui(model_path, vocab_path):
 
         gr.Markdown(
             f"**Checkpoint:** `{model_path}`  \n**Vocab:** `{vocab_path}`  \n"
+            f"**Hugging Face Hub:** `{HF_REPO_ID}`  \n"
             "Model path can be overridden with `--model` / `--vocab` or the "
             "`AKSARA_MODEL_PATH` / `AKSARA_VOCAB_PATH` environment variables."
         )
@@ -369,22 +398,31 @@ def build_ui(model_path, vocab_path):
 
 
 def main():
+    default_port = int(
+        os.environ.get("PORT", os.environ.get("GRADIO_SERVER_PORT", 7860))
+    )
     parser = argparse.ArgumentParser(description="Gradio UI for Aksara Javanese OCR.")
     parser.add_argument(
         "--model", type=Path,
-        default=Path(__import__("os").environ.get("AKSARA_MODEL_PATH", DEFAULT_MODEL)),
+        default=Path(os.environ.get("AKSARA_MODEL_PATH", DEFAULT_MODEL)),
     )
     parser.add_argument(
         "--vocab", type=Path,
-        default=Path(__import__("os").environ.get("AKSARA_VOCAB_PATH", DEFAULT_VOCAB)),
+        default=Path(os.environ.get("AKSARA_VOCAB_PATH", DEFAULT_VOCAB)),
     )
-    parser.add_argument("--host", default=__import__("os").environ.get(
-        "GRADIO_SERVER_NAME", "0.0.0.0"))
-    parser.add_argument("--port", type=int, default=int(
-        __import__("os").environ.get("GRADIO_SERVER_PORT", 7860)))
-    parser.add_argument("--no-browser", action="store_true",
-                        default=bool(__import__("os").environ.get("SPACE_ID")))
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("GRADIO_SERVER_NAME", "0.0.0.0"),
+    )
+    parser.add_argument("--port", type=int, default=default_port)
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        default=bool(os.environ.get("SPACE_ID") or os.environ.get("RAILWAY_ENVIRONMENT")),
+    )
     args = parser.parse_args()
+
+    ensure_hf_assets(args.model, args.vocab)
 
     for path in (args.model, args.vocab):
         if not path.exists():
