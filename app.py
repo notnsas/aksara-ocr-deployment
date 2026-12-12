@@ -64,6 +64,13 @@ HF_ASSETS = [
      HF_REPO_ID, "vocab_v3.3.1.json", 200),
 ]
 
+# The EasyOCR detector needs roughly 400 MB on top of torch, which does not fit a
+# 512 MB Heroku dyno. With AKSARA_ENABLE_DETECTOR=0 the app runs on the OpenCV
+# projection splitter only, which needs no extra model at all.
+DETECTOR_ENABLED = os.environ.get("AKSARA_ENABLE_DETECTOR", "1").lower() not in (
+    "0", "false", "no", "off"
+)
+
 # Memory guards: big scans make the EasyOCR detector allocate several GB.
 MAX_SIDE_DEFAULT = 1280
 MAX_REGIONS = 80
@@ -145,7 +152,13 @@ def get_model(model_path, vocab_path):
 
 
 def get_reader(gpu):
-    """EasyOCR line detector, created on first use (it is the slow part)."""
+    """EasyOCR line detector, created on first use (it is the slow part).
+
+    Returns None when the detector is disabled, so callers fall back to the
+    projection splitter instead of loading ~400 MB of weights.
+    """
+    if not DETECTOR_ENABLED:
+        return None
     with LOCK:
         key = bool(gpu)
         if _STATE["reader"] is None or _STATE["reader_key"] != key:
@@ -259,23 +272,35 @@ def run_ocr(image, mode, min_confidence, max_side, detector_on_cpu,
 
     if mode.startswith("Auto"):
         reader = get_reader(not detector_on_cpu and torch.cuda.is_available())
-        detections = reader.readtext(
-            cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-            detail=1,
-            paragraph=False,
-            canvas_size=max_side,
-            mag_ratio=1.0,
-            batch_size=1,
-        )
-        regions = [
-            region
-            for region in core.prepare_detections(detections, rgb.shape)
-            if region["confidence"] >= min_confidence
-        ][:MAX_REGIONS]
-        source = "EasyOCR line detection"
-        if not regions:
-            regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height, "confidence": 1.0}]
-            source = "no region found -> whole image as one line"
+        if reader is None:
+            # Detector disabled (small dyno): fall back to the ink-projection split.
+            regions = split_lines_projection(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+            source = "projection line split (detector disabled)"
+            if not regions:
+                regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height,
+                            "confidence": 1.0}]
+                source = "no region found -> whole image as one line"
+            else:
+                regions = [{**region, "confidence": 1.0} for region in regions]
+        else:
+            detections = reader.readtext(
+                cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                detail=1,
+                paragraph=False,
+                canvas_size=max_side,
+                mag_ratio=1.0,
+                batch_size=1,
+            )
+            regions = [
+                region
+                for region in core.prepare_detections(detections, rgb.shape)
+                if region["confidence"] >= min_confidence
+            ][:MAX_REGIONS]
+            source = "EasyOCR line detection"
+            if not regions:
+                regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height,
+                            "confidence": 1.0}]
+                source = "no region found -> whole image as one line"
     elif mode.startswith("Projection"):
         regions = split_lines_projection(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
         source = "projection line split"
@@ -367,10 +392,18 @@ def build_ui(model_path, vocab_path):
                     height=320,
                 )
                 mode = gr.Radio(
-                    choices=["Auto (EasyOCR detector)", "Projection split", "Whole image (single line)"],
-                    value="Auto (EasyOCR detector)",
+                    choices=(
+                        ["Auto (EasyOCR detector)", "Projection split",
+                         "Whole image (single line)"]
+                        if DETECTOR_ENABLED else
+                        ["Projection split", "Whole image (single line)"]
+                    ),
+                    value="Auto (EasyOCR detector)" if DETECTOR_ENABLED else "Projection split",
                     label="Line segmentation",
-                    info="Projection split works better on aksara scans than the Latin detector.",
+                    info=("Projection split works better on aksara scans than the Latin "
+                          "detector.") if DETECTOR_ENABLED else
+                         ("Detector dimatikan (AKSARA_ENABLE_DETECTOR=0) supaya cukup "
+                          "RAM di dyno 512 MB; pemisah baris memakai proyeksi tinta."),
                 )
                 min_conf = gr.Slider(
                     0.0, 0.95, value=0.30, step=0.05,
@@ -465,8 +498,11 @@ def main():
     print("Available checkpoints:")
     for label in discover_checkpoints():
         print(f"  - {label}")
-    print("Model ready. Warming up EasyOCR detector ...")
-    get_reader(torch.cuda.is_available())
+    if DETECTOR_ENABLED:
+        print("Model ready. Warming up EasyOCR detector ...")
+        get_reader(torch.cuda.is_available())
+    else:
+        print("Model ready. EasyOCR detector disabled (AKSARA_ENABLE_DETECTOR=0).")
     print(f"Starting UI at http://{args.host}:{args.port}")
 
     build_ui(args.model, args.vocab).queue().launch(

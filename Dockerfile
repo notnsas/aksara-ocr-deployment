@@ -18,7 +18,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m -u 1000 user
 USER user
 ENV HOME=/home/user \
-    PATH=/home/user/.local/bin:$PATH
+    PATH=/home/user/.local/bin:$PATH \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
+    PYTHONUNBUFFERED=1
+
+# Why those limits: a 512 MB dyno dies on per-thread BLAS pools and on glibc
+# keeping one malloc arena per thread. One thread + two arenas costs a little CPU
+# and saves several hundred megabytes of resident memory.
 
 WORKDIR $HOME/app
 
