@@ -8,3 +8,7 @@ models/**/*.pth
 models/**/*.pt
 models/**/*.bin
 models/**/*.json
+
+# Secrets: local HF token, never commit this.
+.env
+.env.*

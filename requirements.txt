@@ -24,3 +24,9 @@ numpy<2.3
 opencv-python-headless
 Pillow
 easyocr==1.7.2
+
+# YOLOv8 line detector option (models/line_detector/line_detector_best.pt).
+# Imported lazily in app.py, so the other segmentation modes never pay for it.
+# ultralytics is AGPL-3.0: fine for coursework, but any redistribution of this
+# app as a network service has to publish the source.
+ultralytics>=8.3,<9
