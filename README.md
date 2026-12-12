@@ -20,6 +20,18 @@ model selector so several checkpoints can be compared on the same image.
 1. **Line detection** — EasyOCR finds text lines in the uploaded page.
 2. **Recognition** — each line is resized to 64×512 greyscale and decoded by a PARSeq CRNN
    (`baudm/parseq`) whose output layer is sized to the checkpoint's vocabulary.
+3. **Decoding** — CTC prefix beam search over the model's log-probabilities (the weights are
+   unchanged; only the decoder is), merged on identical blank/repeat patterns so the beams hold
+   distinct *label sequences* rather than duplicate paths.
+
+| env var | default | meaning |
+|---|---|---|
+| `AKSARA_BEAM_WIDTH` | `8` | beams kept alive; `0` restores plain greedy argmax |
+| `AKSARA_BEAM_TOP_CHARS` | `32` | characters expanded per beam per timestep; `0` = all |
+
+Set them with `heroku config:set AKSARA_BEAM_WIDTH=0 -a ocr-aksara` to A/B greedy against
+beam on the deployed app without a code change. Beam 8 costs roughly 47 ms per line on CPU
+(measured at T=128, 115 classes), so a full page is still dominated by the CNN forward pass.
 
 ## Checkpoints available in the dropdown
 

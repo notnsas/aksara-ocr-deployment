@@ -1,5 +1,8 @@
 ﻿import argparse
+import heapq
 import json
+import math
+import os
 import unicodedata
 from pathlib import Path
 
@@ -13,6 +16,11 @@ from torchvision import transforms
 IMAGE_HEIGHT = 64
 IMAGE_WIDTH = 512
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# CTC decoding. 0 = greedy argmax (the old behaviour), >0 = prefix beam search.
+# Read from the environment so the deployed app can be switched without a code change.
+BEAM_WIDTH = int(os.environ.get("AKSARA_BEAM_WIDTH", "8"))
+BEAM_TOP_CHARS = int(os.environ.get("AKSARA_BEAM_TOP_CHARS", "32"))
 
 
 class HubCRNN(torch.nn.Module):
@@ -115,6 +123,113 @@ def decode_predictions(predictions, idx_to_char):
     return "".join(decoded)
 
 
+NEG_INF = float("-inf")
+
+
+def _log_add(left, right):
+    """Numerically safe log(exp(left) + exp(right))."""
+    if left == NEG_INF:
+        return right
+    if right == NEG_INF:
+        return left
+    if left < right:
+        left, right = right, left
+    return left + math.log1p(math.exp(right - left))
+
+
+def decode_predictions_beam(predictions, idx_to_char, beam_width=None,
+                            top_chars=None, blank_idx=0, length_penalty=0.0):
+    """CTC prefix beam search.
+
+    Keeps the `beam_width` most probable *label sequences* alive instead of
+    committing to the single best class at every timestep. Unlike a plain beam
+    over timesteps this is CTC-aware: paths that differ only by blank/repeat
+    patterns are merged, because they decode to the same string.
+
+    Accepts a (T, V) matrix or a (1, T, V) torch tensor of log probabilities
+    (the model already returns log_softmax, so nothing else is needed here).
+    Pure Python on purpose: no numpy, so the same code runs anywhere.
+    """
+    if beam_width is None:
+        beam_width = BEAM_WIDTH
+    if top_chars is None:
+        top_chars = BEAM_TOP_CHARS
+
+    log_probs = predictions
+    if hasattr(log_probs, "detach"):
+        log_probs = log_probs.detach().cpu().tolist()
+    elif hasattr(log_probs, "tolist"):
+        log_probs = log_probs.tolist()
+    if log_probs and isinstance(log_probs[0], (list, tuple)) and \
+            log_probs[0] and isinstance(log_probs[0][0], (list, tuple)):
+        log_probs = log_probs[0]
+
+    if beam_width < 1 or not log_probs:
+        return ""
+
+    # (prefix, log-prob ending in blank, log-prob ending in non-blank)
+    beams = [((), 0.0, NEG_INF)]
+
+    for timestep in log_probs:
+        blank_logp = timestep[blank_idx]
+        if top_chars and top_chars < len(timestep):
+            candidates = heapq.nlargest(top_chars, range(len(timestep)),
+                                        key=timestep.__getitem__)
+        else:
+            candidates = range(len(timestep))
+
+        next_blank = {}
+        next_nonblank = {}
+        for prefix, prob_blank, prob_nonblank in beams:
+            total = _log_add(prob_blank, prob_nonblank)
+
+            # Staying on this prefix by emitting blank.
+            next_blank[prefix] = _log_add(
+                next_blank.get(prefix, NEG_INF), total + blank_logp)
+
+            for char in candidates:
+                if char == blank_idx:
+                    continue
+                char_logp = timestep[char]
+                if prefix and char == prefix[-1]:
+                    # Repeat after a non-blank collapses into the same prefix,
+                    # but only when no blank separates them.
+                    next_nonblank[prefix] = _log_add(
+                        next_nonblank.get(prefix, NEG_INF),
+                        prob_nonblank + char_logp)
+                    extended = prefix + (char,)
+                    next_nonblank[extended] = _log_add(
+                        next_nonblank.get(extended, NEG_INF),
+                        prob_blank + char_logp)
+                else:
+                    extended = prefix + (char,)
+                    next_nonblank[extended] = _log_add(
+                        next_nonblank.get(extended, NEG_INF),
+                        total + char_logp)
+
+        scored = []
+        for prefix in set(next_blank) | set(next_nonblank):
+            prob_blank = next_blank.get(prefix, NEG_INF)
+            prob_nonblank = next_nonblank.get(prefix, NEG_INF)
+            scored.append((_log_add(prob_blank, prob_nonblank),
+                           prefix, prob_blank, prob_nonblank))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        beams = [(prefix, prob_blank, prob_nonblank)
+                 for _, prefix, prob_blank, prob_nonblank in scored[:beam_width]]
+
+    def final_score(beam):
+        prefix, prob_blank, prob_nonblank = beam
+        total = _log_add(prob_blank, prob_nonblank)
+        if length_penalty:
+            # Without this a beam search tends to prefer short output and
+            # silently drops sandhangan. 0.0 = plain MAP.
+            return total / (max(1, len(prefix)) ** length_penalty)
+        return total
+
+    best = max(beams, key=final_score)
+    return "".join(idx_to_char.get(str(index), "") for index in best[0])
+
+
 class SimpleCustomCRNN(torch.nn.Module):
     """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
 
@@ -203,7 +318,10 @@ def recognize(model, idx_to_char, image):
     )(Image.fromarray(rgb)).unsqueeze(0).to(DEVICE)
     with torch.inference_mode():
         prediction = model(tensor)
-    aksara_text = decode_predictions(prediction, idx_to_char)
+    if BEAM_WIDTH > 0:
+        aksara_text = decode_predictions_beam(prediction, idx_to_char)
+    else:
+        aksara_text = decode_predictions(prediction, idx_to_char)
     return aksara_text, transliterate(aksara_text)
 
 
