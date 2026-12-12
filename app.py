@@ -68,27 +68,8 @@ HF_ASSETS = [
 MAX_SIDE_DEFAULT = 1280
 MAX_REGIONS = 80
 
-# YOLOv8 line detector (one class: text_line), fine-tuned on aksara page lines.
-# Not carried in git: .gitignore drops models/**/*.pt and .gitattributes routes *.pt
-# through Git LFS, which actions/checkout does not fetch by default. Downloaded on
-# first use instead, exactly like the HF checkpoints above.
-DETECTOR_FILENAME = "line_detector_best.pt"
-DETECTOR_WEIGHTS = Path(os.environ.get(
-    "AKSARA_DETECTOR_WEIGHTS",
-    str(ROOT / "models" / "line_detector" / DETECTOR_FILENAME),
-))
-# Tried in order. Our own Hub repo first; the upstream GitHub copy is a fallback so
-# the mode keeps working before/independently of that upload.
-DETECTOR_URLS = [
-    url for url in (
-        os.environ.get("AKSARA_DETECTOR_URL"),
-        f"https://huggingface.co/{HF_REPO_ID_V6_4}/resolve/main/{DETECTOR_FILENAME}",
-        "https://raw.githubusercontent.com/cindykusumaningrum44-web/ocr-aksara-jawa/main/best.pt",
-    ) if url
-]
-
 LOCK = threading.Lock()
-_STATE = {"models": {}, "reader": None, "reader_key": None, "yolo": None}
+_STATE = {"models": {}, "reader": None, "reader_key": None}
 
 
 def ensure_hf_assets(model_path: Path = None, vocab_path: Path = None):
@@ -175,76 +156,11 @@ def get_reader(gpu):
         return _STATE["reader"]
 
 
-def ensure_detector_weights():
-    """Fetch the YOLO line detector if it is missing or a Git LFS pointer."""
-    if DETECTOR_WEIGHTS.exists() and DETECTOR_WEIGHTS.stat().st_size >= 1_000_000:
-        return DETECTOR_WEIGHTS
-    DETECTOR_WEIGHTS.parent.mkdir(parents=True, exist_ok=True)
-    errors = []
-    for url in DETECTOR_URLS:
-        try:
-            print(f"Downloading YOLO line detector from {url} ...")
-            urllib.request.urlretrieve(url, DETECTOR_WEIGHTS)
-            size = DETECTOR_WEIGHTS.stat().st_size
-            if size >= 1_000_000:
-                print(f"Saved {DETECTOR_WEIGHTS} ({size:,} bytes)")
-                return DETECTOR_WEIGHTS
-            errors.append(f"{url} -> only {size:,} bytes")
-        except Exception as error:
-            errors.append(f"{url} -> {error}")
-    raise RuntimeError(
-        "Could not download the YOLO line detector. Tried: " + "; ".join(errors)
-    )
-
-
-def get_yolo_detector():
-    """YOLOv8 line detector, created on first use (it is the slow part)."""
-    with LOCK:
-        if _STATE["yolo"] is None:
-            try:
-                from ultralytics import YOLO
-            except ImportError as error:
-                raise RuntimeError(
-                    "ultralytics is required for the YOLO detector. "
-                    "Install it with: pip install ultralytics"
-                ) from error
-            _STATE["yolo"] = YOLO(str(ensure_detector_weights()))
-        return _STATE["yolo"]
-
-
-def detect_lines_yolo(image_bgr, min_confidence=0.30):
-    """One bounding box per text line from the fine-tuned YOLOv8 detector.
-
-    Boxes come back already hugging the line, ordered top-to-bottom then
-    left-to-right, in the same dict shape the rest of the pipeline expects.
-    """
-    model = get_yolo_detector()
-    # Low internal threshold on purpose: `min_confidence` is the single gate, the
-    # same way the EasyOCR branch filters afterwards. The detector's F1 peaks
-    # around 0.43, so anything much below that admits false boxes.
-    result = model.predict(image_bgr, conf=0.05, iou=0.5, verbose=False)[0]
-    height, width = image_bgr.shape[:2]
-    regions = []
-    if result.boxes is not None:
-        for box in result.boxes:
-            x0, y0, x1, y1 = (int(v) for v in box.xyxy[0].tolist())
-            score = float(box.conf[0])
-            x0, y0 = max(0, x0), max(0, y0)
-            x1, y1 = min(width, x1), min(height, y1)
-            if x1 <= x0 or y1 <= y0 or score < min_confidence:
-                continue
-            regions.append({
-                "x0": x0, "y0": y0, "x1": x1, "y1": y1, "confidence": score,
-            })
-    regions.sort(key=lambda region: (region["y0"], region["x0"]))
-    return regions[:MAX_REGIONS]
-
-
-def crop_with_padding(image, x0, y0, x1, y1, pad_x_ratio=0.04, pad_y_ratio=0.20):
+def crop_with_padding(image, x0, y0, x1, y1):
     """Same padding the CLI inference uses, so crops match its behaviour."""
     height, width = image.shape[:2]
-    pad_x = max(5, int((x1 - x0) * pad_x_ratio))
-    pad_y = max(8, int((y1 - y0) * pad_y_ratio))
+    pad_x = max(5, int((x1 - x0) * 0.04))
+    pad_y = max(8, int((y1 - y0) * 0.20))
     return (
         image[max(0, y0 - pad_y) : min(height, y1 + pad_y),
               max(0, x0 - pad_x) : min(width, x1 + pad_x)],
@@ -360,16 +276,6 @@ def run_ocr(image, mode, min_confidence, max_side, detector_on_cpu,
         if not regions:
             regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height, "confidence": 1.0}]
             source = "no region found -> whole image as one line"
-    elif mode.startswith("YOLO"):
-        try:
-            regions = detect_lines_yolo(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-                                        min_confidence)
-        except Exception as error:
-            raise gr.Error(f"YOLO detector failed: {error}")
-        source = "YOLO text_line detector"
-        if not regions:
-            regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height, "confidence": 1.0}]
-            source = "YOLO found no line -> whole image as one line"
     elif mode.startswith("Projection"):
         regions = split_lines_projection(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
         source = "projection line split"
@@ -383,16 +289,9 @@ def run_ocr(image, mode, min_confidence, max_side, detector_on_cpu,
     canvas = Image.fromarray(rgb)
     rows, aksara_lines, latin_lines = [], [], []
 
-    # A trained YOLO box already hugs the line, so the wide vertical pad that
-    # suits the Latin detector would drag in the line below (and with it, spurious
-    # suku/pangkon). Keep it tight for YOLO boxes only.
-    pad_y_ratio = 0.06 if mode.startswith("YOLO") else 0.20
-    pad_x_ratio = 0.03 if mode.startswith("YOLO") else 0.04
-
     for index, region in enumerate(regions, 1):
         crop, cx0, cy0, cx1, cy1 = crop_with_padding(
-            rgb, region["x0"], region["y0"], region["x1"], region["y1"],
-            pad_x_ratio=pad_x_ratio, pad_y_ratio=pad_y_ratio,
+            rgb, region["x0"], region["y0"], region["x1"], region["y1"]
         )
         if crop.size == 0:
             continue
@@ -468,16 +367,10 @@ def build_ui(model_path, vocab_path):
                     height=320,
                 )
                 mode = gr.Radio(
-                    choices=["Auto (EasyOCR detector)",
-                             "YOLO line detector (aksara)",
-                             "Projection split",
-                             "Whole image (single line)"],
+                    choices=["Auto (EasyOCR detector)", "Projection split", "Whole image (single line)"],
                     value="Auto (EasyOCR detector)",
                     label="Line segmentation",
-                    info="YOLO is fine-tuned on aksara page lines; EasyOCR is a Latin "
-                         "detector. Use 'Whole image' if you already crop one line. "
-                         "The detector confidence slider matters most for YOLO "
-                         "(its F1 peaks near 0.43).",
+                    info="Projection split works better on aksara scans than the Latin detector.",
                 )
                 min_conf = gr.Slider(
                     0.0, 0.95, value=0.30, step=0.05,
