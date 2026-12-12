@@ -368,9 +368,13 @@ def build_ui(model_path, vocab_path):
                 )
                 mode = gr.Radio(
                     choices=["Auto (EasyOCR detector)", "Projection split", "Whole image (single line)"],
-                    value="Auto (EasyOCR detector)",
+                    value="Projection split",
                     label="Line segmentation",
-                    info="Projection split works better on aksara scans than the Latin detector.",
+                    info="Default 'Projection split' = OpenCV ink profile, no extra model; "
+                         "the 512 MB dyno cannot hold EasyOCR and PARSeq together. "
+                         "'Auto (EasyOCR)' still works but loads ~200 MB and may "
+                         "exceed the memory quota. Use 'Whole image' when you "
+                         "already crop one line.",
                 )
                 min_conf = gr.Slider(
                     0.0, 0.95, value=0.30, step=0.05,
@@ -465,8 +469,17 @@ def main():
     print("Available checkpoints:")
     for label in discover_checkpoints():
         print(f"  - {label}")
-    print("Model ready. Warming up EasyOCR detector ...")
-    get_reader(torch.cuda.is_available())
+    # EasyOCR memakan ~200 MB begitu dimuat. Di dyno 512 MB, model PARSeq saja
+    # sudah ~615 MB (120% kuota, 56x error R14), jadi memuat detektor saat boot
+    # membuat proses kena R15 lalu crash berulang dan dyno restart terus.
+    # Sekarang detektor hanya dimuat kalau mode 'Auto (EasyOCR)' benar-benar
+    # dipilih, dan pemanasan saat boot hanya kalau diminta lewat env.
+    if os.environ.get("AKSARA_WARM_DETECTOR") == "1":
+        print("Warming up EasyOCR detector (AKSARA_WARM_DETECTOR=1) ...")
+        get_reader(torch.cuda.is_available())
+    else:
+        print("Model ready. EasyOCR lazy-load, hanya pada mode "
+              "'Auto (EasyOCR detector)'. Hemat ~200 MB.")
     print(f"Starting UI at http://{args.host}:{args.port}")
 
     build_ui(args.model, args.vocab).queue().launch(
