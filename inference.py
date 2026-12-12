@@ -115,14 +115,68 @@ def decode_predictions(predictions, idx_to_char):
     return "".join(decoded)
 
 
+class SimpleCustomCRNN(torch.nn.Module):
+    """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
+
+    Ini model pembanding pada notebook v6.4 (bukan PARSeq). Lebar BiLSTM-nya
+    dibaca dari checkpoint, jadi arsitekturnya tidak perlu ditulis ulang di sini.
+    """
+
+    def __init__(self, num_classes, hidden_size=465):
+        super().__init__()
+        self.cnn = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.BatchNorm2d(32),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+            torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.BatchNorm2d(64),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+            torch.nn.Conv2d(64, 128, 3, padding=1), torch.nn.BatchNorm2d(128),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d((2, 1), (2, 1)),
+            torch.nn.Conv2d(128, 256, 3, padding=1), torch.nn.BatchNorm2d(256),
+            torch.nn.ReLU(inplace=True),
+        )
+        self.rnn = torch.nn.LSTM(256, hidden_size, num_layers=2,
+                                 bidirectional=True, batch_first=True, dropout=0.1)
+        self.fc = torch.nn.Linear(hidden_size * 2, num_classes)
+
+    def forward(self, images):
+        features = self.cnn(images)
+        features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
+        features = features.squeeze(2).permute(0, 2, 1)
+        sequence, _ = self.rnn(features)
+        return torch.nn.functional.log_softmax(self.fc(sequence), dim=2)
+
+
+def detect_architecture(state_dict):
+    """Tentukan arsitektur dari nama kunci checkpoint, bukan dari nama berkas."""
+    keys = list(state_dict)
+    if any(key.startswith("crnn.") for key in keys):
+        return "parseq"
+    if any(key.startswith("cnn.") for key in keys) and any(key.startswith("rnn.") for key in keys):
+        return "custom"
+    raise RuntimeError(
+        "Checkpoint ini bukan CRNN aksara yang dikenal (tidak ada awalan 'crnn.' "
+        "maupun 'cnn.'/'rnn.'): " + ", ".join(keys[:3])
+    )
+
+
 def load_model(model_path, vocab_path):
     with open(vocab_path, encoding="utf-8") as file:
         char_to_idx = json.load(file)
     idx_to_char = {str(index): char for char, index in char_to_idx.items()}
-    model = HubCRNN(len(char_to_idx) + 1).to(DEVICE)
     checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
-    model.load_state_dict(checkpoint["model_state"])
+    state_dict = checkpoint["model_state"]
+    num_classes = len(char_to_idx) + 1
+
+    architecture = detect_architecture(state_dict)
+    if architecture == "parseq":
+        model = HubCRNN(num_classes).to(DEVICE)
+    else:
+        hidden_size = int(state_dict["rnn.weight_ih_l0"].shape[0]) // 4
+        model = SimpleCustomCRNN(num_classes, hidden_size=hidden_size).to(DEVICE)
+
+    model.load_state_dict(state_dict)
     model.eval()
+    print(f"Loaded {Path(model_path).name} ({architecture}, {num_classes} kelas)")
     return model, idx_to_char
 
 

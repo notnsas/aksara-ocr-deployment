@@ -35,6 +35,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=user . .
 
+# Bake the checkpoints into the image: the repo keeps them in Git LFS, and a build
+# that only has the pointer files would download ~66 MB from the Hub on every
+# dyno start. Fetching them here moves that cost to build time.
+RUN python -c "import app; app.ensure_hf_assets()"
+
 # Pre-download EasyOCR detector & PARSeq repo so startup doesn't stall
 RUN python -c "import easyocr; easyocr.Reader(['en'], gpu=False, verbose=False)"
 

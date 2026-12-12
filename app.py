@@ -36,12 +36,33 @@ sys.path.insert(0, str(ROOT))
 
 import inference as core  # noqa: E402  (shared model/decode/transliteration helpers)
 
-HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"
-MODEL_FILENAME = "best_aksara_jawa_v3.3.1.pth"
-VOCAB_FILENAME = "vocab_v3.3.1.json"
+HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"      # aset v3.3.1
+HF_REPO_ID_V6_4 = "Hamusssss12/aksara-ocr-v6-4"        # aset v6.4
 
-DEFAULT_MODEL = ROOT / "models" / "models_v3.3.1" / MODEL_FILENAME
-DEFAULT_VOCAB = ROOT / "models" / "models_v3.3.1" / VOCAB_FILENAME
+V6_4_DIR = ROOT / "models" / "models_v6_4"
+DEFAULT_MODEL = V6_4_DIR / "best_main_v6_4.pth"        # finetuned (PARSeq)
+DEFAULT_VOCAB = V6_4_DIR / "vocab_v6_4.json"
+
+# Label yang muncul di dropdown model.
+MODEL_LABELS = {
+    "best_main_v6_4.pth": "v6.4 finetuned - PARSeq pra-latih "
+                          "(val CER 0.0948 | test CER 0.1323)",
+    "best_baseline_v6_4.pth": "v6.4 base - CNN+BiLSTM dari nol "
+                              "(val CER 0.1098 | test CER 0.1523)",
+    "best_aksara_jawa_v5.pth": "v5 - korpus sintetis 60k teks nyata (val CER 0.0404)",
+    "best_aksara_jawa_v3.3.1.pth": "v3.3.1 - pipeline lama (val CER 0.1585)",
+}
+
+# (berkas lokal, repo HF, nama berkas di repo, ukuran minimum yang wajar)
+HF_ASSETS = [
+    (DEFAULT_MODEL, HF_REPO_ID_V6_4, "best_main_v6_4.pth", 10_000),
+    (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4, "best_baseline_v6_4.pth", 10_000),
+    (DEFAULT_VOCAB, HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
+    (ROOT / "models" / "models_v3.3.1" / "best_aksara_jawa_v3.3.1.pth",
+     HF_REPO_ID, "best_aksara_jawa_v3.3.1.pth", 10_000),
+    (ROOT / "models" / "models_v3.3.1" / "vocab_v3.3.1.json",
+     HF_REPO_ID, "vocab_v3.3.1.json", 200),
+]
 
 # Memory guards: big scans make the EasyOCR detector allocate several GB.
 MAX_SIDE_DEFAULT = 1280
@@ -51,28 +72,31 @@ LOCK = threading.Lock()
 _STATE = {"models": {}, "reader": None, "reader_key": None}
 
 
-def ensure_hf_assets(model_path: Path, vocab_path: Path):
-    """Download model & vocab from Hugging Face if missing or Git LFS pointer."""
-    assets = [
-        (
-            model_path,
-            f"https://huggingface.co/{HF_REPO_ID}/resolve/main/{MODEL_FILENAME}",
-            10_000,  # LFS pointers are ~130 bytes; real weights are >10 KB
-        ),
-        (
-            vocab_path,
-            f"https://huggingface.co/{HF_REPO_ID}/resolve/main/{VOCAB_FILENAME}",
-            200,
-        ),
-    ]
-    for target_path, url, min_bytes in assets:
+def ensure_hf_assets(model_path: Path = None, vocab_path: Path = None):
+    """Download model & vocab from Hugging Face if missing or Git LFS pointer.
+
+    LFS pointers are ~130 bytes, so anything smaller than `min_bytes` is treated as
+    absent and fetched again.
+    """
+    assets = list(HF_ASSETS)
+    known = {str(Path(item[0]).resolve()).lower() for item in assets}
+    for extra in (model_path, vocab_path):
+        if extra is None:
+            continue
+        extra = Path(extra)
+        if str(extra.resolve()).lower() not in known:
+            assets.append((extra, HF_REPO_ID_V6_4, extra.name, 200))
+
+    for target_path, repo_id, filename, min_bytes in assets:
+        target_path = Path(target_path)
         needs_download = (
             not target_path.exists()
             or target_path.stat().st_size < min_bytes
         )
         if needs_download:
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            print(f"Downloading {target_path.name} from {HF_REPO_ID} ...")
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+            print(f"Downloading {filename} from {repo_id} ...")
             urllib.request.urlretrieve(url, target_path)
             print(f"Saved {target_path} ({target_path.stat().st_size:,} bytes)")
 
@@ -85,20 +109,27 @@ def discover_checkpoints():
     garbage.
     """
     choices = {}
-    for checkpoint in sorted(
-        ROOT.glob("models/models_*/best_aksara_jawa_*.pth"),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    ):
+    found = []
+    for pattern in ("models/models_*/best_aksara_jawa_*.pth",
+                    "models/models_*/best_main_*.pth",
+                    "models/models_*/best_baseline_*.pth"):
+        found.extend(ROOT.glob(pattern))
+
+    for checkpoint in sorted(found, key=lambda path: path.stat().st_mtime, reverse=True):
         if checkpoint.stat().st_size < 10_000:
             continue
         folder = checkpoint.parent.name
         if folder.startswith(("models_v4", "models_v2")):
             continue
+        if checkpoint.name in choices:
+            continue
         vocabs = sorted(checkpoint.parent.glob("vocab*.json"))
         if not vocabs:
             continue
-        label = f"{folder.replace('models_v', 'v')}  ({checkpoint.name})"
+        label = MODEL_LABELS.get(
+            checkpoint.name,
+            f"{folder.replace('models_v', 'v')}  ({checkpoint.name})",
+        )
         choices[label] = (checkpoint, vocabs[0])
     return choices
 
@@ -313,25 +344,26 @@ def build_ui(model_path, vocab_path):
     with gr.Blocks(title="Aksara Javanese OCR - CRNN") as demo:
         gr.Markdown(
             "# Aksara Javanese OCR\n"
-            "CRNN (PARSeq backbone) trained on synthetic + real Javanese script. "
-            "Pick a checkpoint below and upload a line crop, a scan, or a manuscript page."
+            "CRNN trained on synthetic + real Javanese script (v6.4: 1.297 baris nyata, "
+            "split 75/10/15 terkunci). Pick a checkpoint, then **upload** an image, "
+            "**paste** from the clipboard, or **take a photo** with the webcam."
         )
 
         model_dropdown = gr.Dropdown(
             choices=list(checkpoints.keys()),
             value=default_choice,
             label="Model checkpoint",
-            info="v3.3.1 = best of the old pipeline (val CER 0.1585) | "
-                 "v5 = real-text synthetic corpus, 60k images (val CER 0.0404, "
-                 "seen-text split)",
+            info="v6.4 base = CNN+BiLSTM dari nol, v6.4 finetuned = PARSeq pra-latih. "
+                 "Keduanya kapasitasnya disamakan (~8,4 juta parameter), jadi "
+                 "selisih CER mengukur manfaat transfer learning.",
         )
 
         with gr.Row():
             with gr.Column(scale=1):
                 image_in = gr.Image(
-                    label="Input image",
+                    label="Input image (upload / clipboard / webcam)",
                     type="numpy",
-                    sources=["upload", "clipboard"],
+                    sources=["upload", "clipboard", "webcam"],
                     height=320,
                 )
                 mode = gr.Radio(

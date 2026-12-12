@@ -1,0 +1,51 @@
+name: Deploy to Heroku
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: heroku-ocr-aksara
+  cancel-in-progress: true
+
+env:
+  HEROKU_APP: ocr-aksara
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for HEROKU_API_KEY
+        id: gate
+        env:
+          KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "HEROKU_API_KEY is not set; skipping the deploy instead of failing."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to the Heroku container registry
+        if: steps.gate.outputs.skip == 'false'
+        run: echo "${{ secrets.HEROKU_API_KEY }}" | docker login --username=_ --password-stdin registry.heroku.com
+
+      - name: Build image
+        if: steps.gate.outputs.skip == 'false'
+        run: docker build -t registry.heroku.com/${{ env.HEROKU_APP }}/web .
+
+      - name: Push image
+        if: steps.gate.outputs.skip == 'false'
+        run: docker push registry.heroku.com/${{ env.HEROKU_APP }}/web
+
+      - name: Release
+        if: steps.gate.outputs.skip == 'false'
+        env:
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          curl -s https://cli-assets.heroku.com/install.sh | sh
+          heroku container:release web --app "$HEROKU_APP"

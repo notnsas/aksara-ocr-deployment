@@ -1,2 +1,10 @@
 __pycache__/
 *.log
+
+# Model weights are NOT stored in git: they are downloaded from the Hugging Face Hub
+# at build/start time (see HF_ASSETS in app.py). The repo was previously carrying them
+# through Git LFS; that copy is gone on purpose.
+models/**/*.pth
+models/**/*.pt
+models/**/*.bin
+models/**/*.json
