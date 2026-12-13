@@ -57,10 +57,16 @@ MODEL_LABELS = {
 
 # (berkas lokal, repo HF, nama berkas di repo, ukuran minimum yang wajar)
 HF_ASSETS = [
-    (DEFAULT_MODEL, HF_REPO_ID_V6_4, "best_main_v6_4_1.pth", 10_000),
-    (DEFAULT_VOCAB, HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
-    (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4, "best_baseline_v6_4.pth", 10_000),
-    (DEFAULT_VOCAB, HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
+    # Path lokal ditulis eksplisit per model. Sebelumnya entri v6.4 memakai
+    # DEFAULT_MODEL, sehingga saat default dipindah ke v6.4.1 entri lama ikut
+    # tertimpa: bobot v6.4 tidak pernah diunduh dan modelnya hilang dari dropdown.
+    (V6_4_1_DIR / "best_main_v6_4_1.pth", HF_REPO_ID_V6_4,
+     "best_main_v6_4_1.pth", 10_000),
+    (V6_4_1_DIR / "vocab_v6_4_1.json", HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
+    (V6_4_DIR / "best_main_v6_4.pth", HF_REPO_ID_V6_4, "best_main_v6_4.pth", 10_000),
+    (V6_4_DIR / "vocab_v6_4.json", HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
+    (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4,
+     "best_baseline_v6_4.pth", 10_000),
     (ROOT / "models" / "models_v3.3.1" / "best_aksara_jawa_v3.3.1.pth",
      HF_REPO_ID, "best_aksara_jawa_v3.3.1.pth", 10_000),
     (ROOT / "models" / "models_v3.3.1" / "vocab_v3.3.1.json",
