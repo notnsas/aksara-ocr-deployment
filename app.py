@@ -47,6 +47,8 @@ DEFAULT_VOCAB = V6_4_1_DIR / "vocab_v6_4_1.json"
 # Label yang muncul di dropdown model.
 MODEL_LABELS = {
     "best_main_v6_4_1.pth": "v6.4.1 finetuned - PARSeq + aug kuat (val CER 0.0861)",
+    "best_baseline_v6_4_1.pth": "v6.4.1 base - CNN+BiLSTM dari nol, aug kuat "
+                                "(val CER 0.1021)",
     "best_main_v6_4.pth": "v6.4 finetuned - PARSeq pra-latih "
                           "(val CER 0.0948 | test CER 0.1323)",
     "best_baseline_v6_4.pth": "v6.4 base - CNN+BiLSTM dari nol "
@@ -63,6 +65,8 @@ HF_ASSETS = [
     (V6_4_1_DIR / "best_main_v6_4_1.pth", HF_REPO_ID_V6_4,
      "best_main_v6_4_1.pth", 10_000),
     (V6_4_1_DIR / "vocab_v6_4_1.json", HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
+    (V6_4_1_DIR / "best_baseline_v6_4_1.pth", HF_REPO_ID_V6_4,
+     "best_baseline_v6_4_1.pth", 10_000),
     (V6_4_DIR / "best_main_v6_4.pth", HF_REPO_ID_V6_4, "best_main_v6_4.pth", 10_000),
     (V6_4_DIR / "vocab_v6_4.json", HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
     (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4,
