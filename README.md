@@ -20,6 +20,18 @@ model selector so several checkpoints can be compared on the same image.
 1. **Line detection** — EasyOCR finds text lines in the uploaded page.
 2. **Recognition** — each line is resized to 64×512 greyscale and decoded by a PARSeq CRNN
    (`baudm/parseq`) whose output layer is sized to the checkpoint's vocabulary.
+3. **Decoding** — CTC prefix beam search over the model's log-probabilities (the weights are
+   unchanged; only the decoder is), merged on identical blank/repeat patterns so the beams hold
+   distinct *label sequences* rather than duplicate paths.
+
+| env var | default | meaning |
+|---|---|---|
+| `AKSARA_BEAM_WIDTH` | `8` | beams kept alive; `0` restores plain greedy argmax |
+| `AKSARA_BEAM_TOP_CHARS` | `32` | characters expanded per beam per timestep; `0` = all |
+
+Set them with `heroku config:set AKSARA_BEAM_WIDTH=0 -a ocr-aksara` to A/B greedy against
+beam on the deployed app without a code change. Beam 8 costs roughly 47 ms per line on CPU
+(measured at T=128, 115 classes), so a full page is still dominated by the CNN forward pass.
 
 ## Checkpoints available in the dropdown
 
@@ -58,6 +70,33 @@ missing or is still a Git LFS pointer:
 The image box accepts three sources: **upload**, **clipboard paste**, and **webcam**
 (a photo taken in the browser on desktop or phone). All three arrive as the same numpy
 array, so the pipeline afterwards is identical.
+
+## Input: unggah, tempel, kamera, dan crop manual
+
+Kotak masukan sekarang `gr.ImageEditor`:
+
+- **Kamera (ponsel/desktop)** - foto langsung. Cermin webcam dimatikan
+  (`WebcamOptions(mirror_webcam=False)`) karena aksara yang dicerminkan bukan
+  aksara, dan orientasi EXIF dari kamera ponsel diterapkan lewat
+  `ImageOps.exif_transpose()` sebelum diproses. Tanpa dua hal itu, foto ponsel
+  tampil miring atau terbalik.
+- **Crop manual** - tarik kotak pada gambar (brush/eraser/layer dimatikan, jadi
+  yang tersedia hanya crop). Hasil crop yang dipakai, bukan gambar aslinya.
+
+## Inferensi: ONNX Runtime, bukan PyTorch
+
+Image produksi **tidak memasang PyTorch**. Alasan: `import torch` saja memakan
+400-600 MB RAM, sedangkan bobot model hanya ~33 MB - itu penyebab OOM/R14 di
+instance kecil. Model yang sama diekspor ke ONNX (fp32 dan int8) dan dijalankan
+`onnxruntime`, yang hemat puluhan MB.
+
+| berkas | ukuran | catatan |
+|---|---|---|
+| `best_main_v6_4_1.onnx` | 33 MB | default, keluaran sama dengan `.pth` |
+| `best_main_v6_4_1_int8.onnx` | 8.4 MB | kuantisasi INT8, ~97% baris identik |
+
+Jalur `.pth` tetap ada kalau torch terpasang (mesin lokal/GPU); pemilihan
+otomatis dari ekstensi berkas.
 
 ## Modes
 

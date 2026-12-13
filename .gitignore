@@ -8,3 +8,10 @@ models/**/*.pth
 models/**/*.pt
 models/**/*.bin
 models/**/*.json
+
+# Secrets: local HF token, never commit this.
+.env
+.env.*
+
+# Bobot ONNX juga tidak disimpan di git; diunduh dari HF Hub saat build.
+models/**/*.onnx

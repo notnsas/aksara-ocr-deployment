@@ -28,46 +28,59 @@ except ImportError:  # local runs have no spaces package
 import cv2
 import gradio as gr
 import numpy as np
-import torch
-from PIL import Image, ImageDraw
+
+try:  # torch hanya ada di mesin lokal/GPU; produksi memakai onnxruntime
+    import torch
+except ImportError:
+    torch = None
+
+from PIL import Image, ImageDraw, ImageOps
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 import inference as core  # noqa: E402  (shared model/decode/transliteration helpers)
 
-HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"      # aset v3.3.1
-HF_REPO_ID_V6_4 = "Hamusssss12/aksara-ocr-v6-4"        # aset v6.4
+HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"      # aset v3.3.1 (.pth, torch)
+HF_REPO_ID_V6_4 = "Hamusssss12/aksara-ocr-v6-4"        # aset v6.4 / v6.4.1 (.onnx)
 
-V6_4_DIR = ROOT / "models" / "models_v6_4"
-DEFAULT_MODEL = V6_4_DIR / "best_main_v6_4.pth"        # finetuned (PARSeq)
-DEFAULT_VOCAB = V6_4_DIR / "vocab_v6_4.json"
+V6_4_1_DIR = ROOT / "models" / "models_v6_4_1"
+DEFAULT_MODEL = V6_4_1_DIR / "best_main_v6_4_1.onnx"     # ONNX fp32, setara .pth
+DEFAULT_VOCAB = V6_4_1_DIR / "vocab_v6_4_1.json"
 
 # Label yang muncul di dropdown model.
 MODEL_LABELS = {
-    "best_main_v6_4.pth": "v6.4 finetuned - PARSeq pra-latih "
-                          "(val CER 0.0948 | test CER 0.1323)",
-    "best_baseline_v6_4.pth": "v6.4 base - CNN+BiLSTM dari nol "
-                              "(val CER 0.1098 | test CER 0.1523)",
-    "best_aksara_jawa_v5.pth": "v5 - korpus sintetis 60k teks nyata (val CER 0.0404)",
+    "best_main_v6_4_1.onnx": "v6.4.1 finetuned - PARSeq pra-latih + aug kuat "
+                             "(val CER 0.0861)",
+    "best_main_v6_4_1_int8.onnx": "v6.4.1 finetuned (int8) - 4x lebih kecil, "
+                                  "~97% prediksi sama",
+    "best_main_v6_4_1.pth": "v6.4.1 finetuned (.pth, butuh torch)",
+    "best_main_v6_4.onnx": "v6.4 finetuned (val CER 0.0948 | test CER 0.1323)",
+    "best_baseline_v6_4.onnx": "v6.4 base - CNN+BiLSTM dari nol "
+                               "(val CER 0.1098 | test CER 0.1523)",
     "best_aksara_jawa_v3.3.1.pth": "v3.3.1 - pipeline lama (val CER 0.1585)",
 }
 
 # (berkas lokal, repo HF, nama berkas di repo, ukuran minimum yang wajar)
+# ONNX diutamakan: runtime torch sendiri memakan 400-600 MB sedangkan onnxruntime
+# puluhan MB, dan dyno kecil tidak sanggup menahan torch + model + UI Gradio.
 HF_ASSETS = [
-    (DEFAULT_MODEL, HF_REPO_ID_V6_4, "best_main_v6_4.pth", 10_000),
-    (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4, "best_baseline_v6_4.pth", 10_000),
-    (DEFAULT_VOCAB, HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
-    (ROOT / "models" / "models_v3.3.1" / "best_aksara_jawa_v3.3.1.pth",
-     HF_REPO_ID, "best_aksara_jawa_v3.3.1.pth", 10_000),
-    (ROOT / "models" / "models_v3.3.1" / "vocab_v3.3.1.json",
-     HF_REPO_ID, "vocab_v3.3.1.json", 200),
+    (DEFAULT_MODEL, HF_REPO_ID_V6_4, "best_main_v6_4_1.onnx", 1_000_000),
+    (V6_4_1_DIR / "best_main_v6_4_1_int8.onnx", HF_REPO_ID_V6_4,
+     "best_main_v6_4_1_int8.onnx", 1_000_000),
+    (DEFAULT_VOCAB, HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
+    (ROOT / "models" / "models_v6_4" / "best_main_v6_4.onnx", HF_REPO_ID_V6_4,
+     "best_main_v6_4.onnx", 1_000_000),
+    (ROOT / "models" / "models_v6_4" / "best_baseline_v6_4.onnx", HF_REPO_ID_V6_4,
+     "best_baseline_v6_4.onnx", 1_000_000),
+    (ROOT / "models" / "models_v6_4" / "vocab_v6_4.json", HF_REPO_ID_V6_4,
+     "vocab_v6_4.json", 200),
 ]
 
 # The EasyOCR detector needs roughly 400 MB on top of torch, which does not fit a
 # 512 MB Heroku dyno. With AKSARA_ENABLE_DETECTOR=0 the app runs on the OpenCV
 # projection splitter only, which needs no extra model at all.
-DETECTOR_ENABLED = os.environ.get("AKSARA_ENABLE_DETECTOR", "1").lower() not in (
+DETECTOR_ENABLED = os.environ.get("AKSARA_ENABLE_DETECTOR", "0").lower() not in (
     "0", "false", "no", "off"
 )
 
@@ -117,7 +130,9 @@ def discover_checkpoints():
     """
     choices = {}
     found = []
-    for pattern in ("models/models_*/best_aksara_jawa_*.pth",
+    for pattern in ("models/models_*/best_main_*.onnx",
+                    "models/models_*/best_baseline_*.onnx",
+                    "models/models_*/best_aksara_jawa_*.pth",
                     "models/models_*/best_main_*.pth",
                     "models/models_*/best_baseline_*.pth"):
         found.extend(ROOT.glob(pattern))
@@ -223,17 +238,49 @@ def split_lines_projection(gray):
 
 
 @spaces.GPU(duration=120)
+def _as_image(value):
+    """Ubah apa pun yang dikirim widget menjadi array RGB (H, W, 3).
+
+    Dipakai bersama oleh tiga sumber: unggahan, tempelan clipboard, dan foto
+    webcam ponsel. Tiga hal yang dulu membuat foto ponsel "aneh":
+
+    1. EXIF orientation - kamera ponsel menyimpan rotasi di metadata, bukan di
+       piksel. Tanpa ImageOps.exif_transpose(), aksara tampil miring/terbalik.
+    2. Cermin - webcam Gradio mencerminkan gambar secara bawaan; aksara yang
+       dicerminkan bukan aksara, jadi cermin dimatikan di widget.
+    3. Kanvas editor - gr.ImageEditor mengirim dict berisi 'background',
+       'layers', dan 'composite'. Yang dipakai adalah 'composite' (hasil crop).
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        # 'composite' = hasil crop; kalau kosong, pakai latar aslinya.
+        value = value.get("composite") or value.get("background")
+    if value is None:
+        return None
+
+    if isinstance(value, Image.Image):
+        return np.asarray(ImageOps.exif_transpose(value).convert("RGB"))
+
+    array = np.asarray(value)
+    if array.dtype != np.uint8:
+        array = np.clip(array, 0, 255).astype(np.uint8)
+    if array.ndim == 2:
+        return cv2.cvtColor(array, cv2.COLOR_GRAY2RGB)
+    if array.shape[2] == 4:
+        return cv2.cvtColor(array, cv2.COLOR_RGBA2RGB)
+    return array
+
+
 def run_ocr(image, mode, min_confidence, max_side, detector_on_cpu,
             model_choice, checkpoints, model_path, vocab_path):
     # Inside a @spaces.GPU call the GPU exists, even though it is absent at start-up.
-    if torch.cuda.is_available():
+    if torch is not None and torch.cuda.is_available():
         core.DEVICE = torch.device("cuda")
 
+    image = _as_image(image)
     if image is None:
-        raise gr.Error("Upload an image first.")
-
-    if isinstance(image, Image.Image):
-        image = np.asarray(image.convert("RGB"))
+        raise gr.Error("Belum ada gambar: unggah, tempel, ambil foto, atau crop dulu.")
     rgb = np.asarray(image)
     if rgb.ndim == 2:
         rgb = cv2.cvtColor(rgb, cv2.COLOR_GRAY2RGB)
@@ -358,6 +405,16 @@ def reset():
     return None, "", "", [], ""
 
 
+# Cermin webcam dimatikan: aksara yang dicerminkan bukan aksara. Gradio lama
+# tidak punya WebcamOptions, jadi argumennya hanya dikirim kalau ada.
+EDITOR_KWARGS = {}
+if hasattr(gr, "WebcamOptions"):
+    try:
+        EDITOR_KWARGS["webcam_options"] = gr.WebcamOptions(mirror_webcam=False)
+    except Exception:  # versi lain, biarkan bawaan
+        EDITOR_KWARGS = {}
+
+
 def build_ui(model_path, vocab_path):
     checkpoints = discover_checkpoints()
     default_choice = next(
@@ -385,25 +442,29 @@ def build_ui(model_path, vocab_path):
 
         with gr.Row():
             with gr.Column(scale=1):
-                image_in = gr.Image(
-                    label="Input image (upload / clipboard / webcam)",
+                image_in = gr.ImageEditor(
+                    label="Gambar masukan - unggah / kamera / clipboard "
+                          "(kotak crop bisa dipakai kalau perlu)",
                     type="numpy",
                     sources=["upload", "clipboard", "webcam"],
-                    height=320,
+                    brush=False,
+                    eraser=False,
+                    layers=False,
+                    height=340,
+                    **EDITOR_KWARGS,
                 )
                 mode = gr.Radio(
-                    choices=(
-                        ["Auto (EasyOCR detector)", "Projection split",
-                         "Whole image (single line)"]
-                        if DETECTOR_ENABLED else
-                        ["Projection split", "Whole image (single line)"]
-                    ),
-                    value="Auto (EasyOCR detector)" if DETECTOR_ENABLED else "Projection split",
+                    choices=(["Auto (EasyOCR detector)", "Projection split",
+                              "Whole image (single line)"] if DETECTOR_ENABLED
+                             else ["Projection split",
+                                   "Whole image (single line)"]),
+                    value=("Auto (EasyOCR detector)" if DETECTOR_ENABLED else "Projection split"),
                     label="Line segmentation",
-                    info=("Projection split works better on aksara scans than the Latin "
-                          "detector.") if DETECTOR_ENABLED else
-                         ("Detector dimatikan (AKSARA_ENABLE_DETECTOR=0) supaya cukup "
-                          "RAM di dyno 512 MB; pemisah baris memakai proyeksi tinta."),
+                    info="Default 'Projection split' = OpenCV ink profile, no extra model; "
+                         "the 512 MB dyno cannot hold EasyOCR and PARSeq together. "
+                         "'Auto (EasyOCR)' still works but loads ~200 MB and may "
+                         "exceed the memory quota. Use 'Whole image' when you "
+                         "already crop one line.",
                 )
                 min_conf = gr.Slider(
                     0.0, 0.95, value=0.30, step=0.05,
@@ -498,11 +559,17 @@ def main():
     print("Available checkpoints:")
     for label in discover_checkpoints():
         print(f"  - {label}")
-    if DETECTOR_ENABLED:
-        print("Model ready. Warming up EasyOCR detector ...")
+    # EasyOCR memakan ~200 MB begitu dimuat. Di dyno 512 MB, model PARSeq saja
+    # sudah ~615 MB (120% kuota, 56x error R14), jadi memuat detektor saat boot
+    # membuat proses kena R15 lalu crash berulang dan dyno restart terus.
+    # Sekarang detektor hanya dimuat kalau mode 'Auto (EasyOCR)' benar-benar
+    # dipilih, dan pemanasan saat boot hanya kalau diminta lewat env.
+    if os.environ.get("AKSARA_WARM_DETECTOR") == "1":
+        print("Warming up EasyOCR detector (AKSARA_WARM_DETECTOR=1) ...")
         get_reader(torch.cuda.is_available())
     else:
-        print("Model ready. EasyOCR detector disabled (AKSARA_ENABLE_DETECTOR=0).")
+        print("Model ready. EasyOCR lazy-load, hanya pada mode "
+              "'Auto (EasyOCR detector)'. Hemat ~200 MB.")
     print(f"Starting UI at http://{args.host}:{args.port}")
 
     build_ui(args.model, args.vocab).queue().launch(

@@ -1,62 +1,87 @@
 ﻿import argparse
+import heapq
 import json
+import math
+import os
 import unicodedata
 from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 from PIL import Image, ImageDraw, ImageFont
-from torchvision import transforms
 
+# PyTorch OPSIONAL. Di dyno 512 MB runtime torch sendiri memakan 400-600 MB, jadi
+# produksi memakai ONNX Runtime (onnxruntime + numpy, puluhan MB). Kalau torch ada
+# (mesin lokal/GPU), jalur .pth tetap tersedia dan dipakai untuk bobot .pth.
+try:
+    import torch
+    from torchvision import transforms
+except ImportError:  # gambar produksi: hanya onnxruntime yang terpasang
+    torch = None
+    transforms = None
 
 IMAGE_HEIGHT = 64
 IMAGE_WIDTH = 512
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+if torch is not None:
+    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+else:
+    class _DeviceStub:
+        """Pengganti core.DEVICE supaya app.py tidak peduli torch ada atau tidak."""
+        type = "onnx"
+
+    DEVICE = _DeviceStub()
+
+# CTC decoding. 0 = greedy argmax (the old behaviour), >0 = prefix beam search.
+# Read from the environment so the deployed app can be switched without a code change.
+BEAM_WIDTH = int(os.environ.get("AKSARA_BEAM_WIDTH", "8"))
+BEAM_TOP_CHARS = int(os.environ.get("AKSARA_BEAM_TOP_CHARS", "32"))
 
 
-class HubCRNN(torch.nn.Module):
-    def __init__(self, num_classes):
-        super().__init__()
-        self.crnn = torch.hub.load("baudm/parseq", "crnn", pretrained=False,
-                                   trust_repo=True)  # torch >= 2.8 asks first
-        in_features = self.crnn.model.rnn[1].linear.in_features
-        self.crnn.model.rnn[1].linear = torch.nn.Linear(in_features, num_classes)
+if torch is not None:
 
-    def forward(self, images):
-        features = self.crnn.model.cnn(images)
-        features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
-        features = features.squeeze(2).permute(0, 2, 1)
-        logits = self.crnn.model.rnn(features)
-        return torch.nn.functional.log_softmax(logits, dim=2)
+    class HubCRNN(torch.nn.Module):
+        def __init__(self, num_classes):
+            super().__init__()
+            self.crnn = torch.hub.load("baudm/parseq", "crnn", pretrained=False,
+                                       trust_repo=True)  # torch >= 2.8 asks first
+            in_features = self.crnn.model.rnn[1].linear.in_features
+            self.crnn.model.rnn[1].linear = torch.nn.Linear(in_features, num_classes)
+
+        def forward(self, images):
+            features = self.crnn.model.cnn(images)
+            features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
+            features = features.squeeze(2).permute(0, 2, 1)
+            logits = self.crnn.model.rnn(features)
+            return torch.nn.functional.log_softmax(logits, dim=2)
 
 
-# Practical default transliteration for common Javanese Unicode characters.
-# It is intentionally Latin-only so it can be rendered with ordinary fonts.
-AKSARA_BASE = {
-    "\ua98f": "ka", "\ua991": "kha", "\ua992": "ga", "\ua993": "gha", "\ua994": "nga",
-    "\ua995": "ca", "\ua996": "cha", "\ua997": "ja", "\ua999": "jha", "\ua99a": "nya",
-    "\ua99b": "ta", "\ua99c": "tha", "\ua99d": "da", "\ua99e": "dha", "\ua99f": "na",
-    "\ua9a0": "ta", "\ua9a1": "tha", "\ua9a2": "da", "\ua9a3": "dha", "\ua9a4": "na",
-    "\ua9a5": "pa", "\ua9a6": "pha", "\ua9a7": "ba", "\ua9a8": "bha", "\ua9a9": "ma",
-    "\ua9aa": "ya", "\ua9ab": "ra", "\ua9ad": "la", "\ua9ae": "wa", "\ua9af": "sha",
-    "\ua9b1": "sa", "\ua9b2": "ha", "\ua984": "a", "\ua986": "i", "\ua988": "u",
-    "\ua98c": "e", "\ua98e": "o",
-}
+    # Practical default transliteration for common Javanese Unicode characters.
+    # It is intentionally Latin-only so it can be rendered with ordinary fonts.
+    AKSARA_BASE = {
+        "\ua98f": "ka", "\ua991": "kha", "\ua992": "ga", "\ua993": "gha", "\ua994": "nga",
+        "\ua995": "ca", "\ua996": "cha", "\ua997": "ja", "\ua999": "jha", "\ua99a": "nya",
+        "\ua99b": "ta", "\ua99c": "tha", "\ua99d": "da", "\ua99e": "dha", "\ua99f": "na",
+        "\ua9a0": "ta", "\ua9a1": "tha", "\ua9a2": "da", "\ua9a3": "dha", "\ua9a4": "na",
+        "\ua9a5": "pa", "\ua9a6": "pha", "\ua9a7": "ba", "\ua9a8": "bha", "\ua9a9": "ma",
+        "\ua9aa": "ya", "\ua9ab": "ra", "\ua9ad": "la", "\ua9ae": "wa", "\ua9af": "sha",
+        "\ua9b1": "sa", "\ua9b2": "ha", "\ua984": "a", "\ua986": "i", "\ua988": "u",
+        "\ua98c": "e", "\ua98e": "o",
+    }
 
-SANDHANGAN = {
-    "\ua9b6": "i", "\ua9b7": "ii", "\ua9b8": "u", "\ua9b9": "uu", "\ua9ba": "e",
-    "\ua9bb": "ai", "\ua9bc": "\u0259", "\ua9bd": "r", "\ua9be": "ya", "\ua9bf": "ra",
-    "\ua981": "ng", "\ua982": "r", "\ua983": "h", "\ua980": "m",
-}
+    SANDHANGAN = {
+        "\ua9b6": "i", "\ua9b7": "ii", "\ua9b8": "u", "\ua9b9": "uu", "\ua9ba": "e",
+        "\ua9bb": "ai", "\ua9bc": "\u0259", "\ua9bd": "r", "\ua9be": "ya", "\ua9bf": "ra",
+        "\ua981": "ng", "\ua982": "r", "\ua983": "h", "\ua980": "m",
+    }
 
-PANGKON = "\ua9c0"
-PUNCTUATION = {
-    "\ua9c0": "",
-    "\ua9c8": ",",
-    "\ua9c9": ".",
-    "\ua9c7": ":",
-}
+    PANGKON = "\ua9c0"
+    PUNCTUATION = {
+        "\ua9c0": "",
+        "\ua9c8": ",",
+        "\ua9c9": ".",
+        "\ua9c7": ":",
+    }
 
 
 def transliterate(text):
@@ -115,35 +140,144 @@ def decode_predictions(predictions, idx_to_char):
     return "".join(decoded)
 
 
-class SimpleCustomCRNN(torch.nn.Module):
-    """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
+NEG_INF = float("-inf")
 
-    Ini model pembanding pada notebook v6.4 (bukan PARSeq). Lebar BiLSTM-nya
-    dibaca dari checkpoint, jadi arsitekturnya tidak perlu ditulis ulang di sini.
+
+def _log_add(left, right):
+    """Numerically safe log(exp(left) + exp(right))."""
+    if left == NEG_INF:
+        return right
+    if right == NEG_INF:
+        return left
+    if left < right:
+        left, right = right, left
+    return left + math.log1p(math.exp(right - left))
+
+
+def decode_predictions_beam(predictions, idx_to_char, beam_width=None,
+                            top_chars=None, blank_idx=0, length_penalty=0.0):
+    """CTC prefix beam search.
+
+    Keeps the `beam_width` most probable *label sequences* alive instead of
+    committing to the single best class at every timestep. Unlike a plain beam
+    over timesteps this is CTC-aware: paths that differ only by blank/repeat
+    patterns are merged, because they decode to the same string.
+
+    Accepts a (T, V) matrix or a (1, T, V) torch tensor of log probabilities
+    (the model already returns log_softmax, so nothing else is needed here).
+    Pure Python on purpose: no numpy, so the same code runs anywhere.
     """
+    if beam_width is None:
+        beam_width = BEAM_WIDTH
+    if top_chars is None:
+        top_chars = BEAM_TOP_CHARS
 
-    def __init__(self, num_classes, hidden_size=465):
-        super().__init__()
-        self.cnn = torch.nn.Sequential(
-            torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.BatchNorm2d(32),
-            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
-            torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.BatchNorm2d(64),
-            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
-            torch.nn.Conv2d(64, 128, 3, padding=1), torch.nn.BatchNorm2d(128),
-            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d((2, 1), (2, 1)),
-            torch.nn.Conv2d(128, 256, 3, padding=1), torch.nn.BatchNorm2d(256),
-            torch.nn.ReLU(inplace=True),
-        )
-        self.rnn = torch.nn.LSTM(256, hidden_size, num_layers=2,
-                                 bidirectional=True, batch_first=True, dropout=0.1)
-        self.fc = torch.nn.Linear(hidden_size * 2, num_classes)
+    log_probs = predictions
+    if hasattr(log_probs, "detach"):
+        log_probs = log_probs.detach().cpu().tolist()
+    elif hasattr(log_probs, "tolist"):
+        log_probs = log_probs.tolist()
+    if log_probs and isinstance(log_probs[0], (list, tuple)) and \
+            log_probs[0] and isinstance(log_probs[0][0], (list, tuple)):
+        log_probs = log_probs[0]
 
-    def forward(self, images):
-        features = self.cnn(images)
-        features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
-        features = features.squeeze(2).permute(0, 2, 1)
-        sequence, _ = self.rnn(features)
-        return torch.nn.functional.log_softmax(self.fc(sequence), dim=2)
+    if beam_width < 1 or not log_probs:
+        return ""
+
+    # (prefix, log-prob ending in blank, log-prob ending in non-blank)
+    beams = [((), 0.0, NEG_INF)]
+
+    for timestep in log_probs:
+        blank_logp = timestep[blank_idx]
+        if top_chars and top_chars < len(timestep):
+            candidates = heapq.nlargest(top_chars, range(len(timestep)),
+                                        key=timestep.__getitem__)
+        else:
+            candidates = range(len(timestep))
+
+        next_blank = {}
+        next_nonblank = {}
+        for prefix, prob_blank, prob_nonblank in beams:
+            total = _log_add(prob_blank, prob_nonblank)
+
+            # Staying on this prefix by emitting blank.
+            next_blank[prefix] = _log_add(
+                next_blank.get(prefix, NEG_INF), total + blank_logp)
+
+            for char in candidates:
+                if char == blank_idx:
+                    continue
+                char_logp = timestep[char]
+                if prefix and char == prefix[-1]:
+                    # Repeat after a non-blank collapses into the same prefix,
+                    # but only when no blank separates them.
+                    next_nonblank[prefix] = _log_add(
+                        next_nonblank.get(prefix, NEG_INF),
+                        prob_nonblank + char_logp)
+                    extended = prefix + (char,)
+                    next_nonblank[extended] = _log_add(
+                        next_nonblank.get(extended, NEG_INF),
+                        prob_blank + char_logp)
+                else:
+                    extended = prefix + (char,)
+                    next_nonblank[extended] = _log_add(
+                        next_nonblank.get(extended, NEG_INF),
+                        total + char_logp)
+
+        scored = []
+        for prefix in set(next_blank) | set(next_nonblank):
+            prob_blank = next_blank.get(prefix, NEG_INF)
+            prob_nonblank = next_nonblank.get(prefix, NEG_INF)
+            scored.append((_log_add(prob_blank, prob_nonblank),
+                           prefix, prob_blank, prob_nonblank))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        beams = [(prefix, prob_blank, prob_nonblank)
+                 for _, prefix, prob_blank, prob_nonblank in scored[:beam_width]]
+
+    def final_score(beam):
+        prefix, prob_blank, prob_nonblank = beam
+        total = _log_add(prob_blank, prob_nonblank)
+        if length_penalty:
+            # Without this a beam search tends to prefer short output and
+            # silently drops sandhangan. 0.0 = plain MAP.
+            return total / (max(1, len(prefix)) ** length_penalty)
+        return total
+
+    best = max(beams, key=final_score)
+    return "".join(idx_to_char.get(str(index), "") for index in best[0])
+
+
+if torch is not None:
+
+    class SimpleCustomCRNN(torch.nn.Module):
+        """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
+
+        Ini model pembanding pada notebook v6.4 (bukan PARSeq). Lebar BiLSTM-nya
+        dibaca dari checkpoint, jadi arsitekturnya tidak perlu ditulis ulang di sini.
+        """
+
+        def __init__(self, num_classes, hidden_size=465):
+            super().__init__()
+            self.cnn = torch.nn.Sequential(
+                torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.BatchNorm2d(32),
+                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+                torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.BatchNorm2d(64),
+                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+                torch.nn.Conv2d(64, 128, 3, padding=1), torch.nn.BatchNorm2d(128),
+                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d((2, 1), (2, 1)),
+                torch.nn.Conv2d(128, 256, 3, padding=1), torch.nn.BatchNorm2d(256),
+                torch.nn.ReLU(inplace=True),
+            )
+            self.rnn = torch.nn.LSTM(256, hidden_size, num_layers=2,
+                                     bidirectional=True, batch_first=True, dropout=0.1)
+            self.fc = torch.nn.Linear(hidden_size * 2, num_classes)
+
+        def forward(self, images):
+            features = self.cnn(images)
+            features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
+            features = features.squeeze(2).permute(0, 2, 1)
+            sequence, _ = self.rnn(features)
+            return torch.nn.functional.log_softmax(self.fc(sequence), dim=2)
 
 
 def detect_architecture(state_dict):
@@ -159,10 +293,52 @@ def detect_architecture(state_dict):
     )
 
 
+class ONNXCRNN:
+    """Pembungkus onnxruntime; antarmukanya dibuat mirip model torch.
+
+    Dipakai produksi: tidak mengimpor torch sama sekali, jadi proses hanya memuat
+    onnxruntime (puluhan MB) alih-alih runtime torch (ratusan MB).
+    """
+
+    def __init__(self, session):
+        self.session = session
+        self.input_name = session.get_inputs()[0].name
+
+    def logits(self, tensor):
+        return self.session.run(None, {self.input_name: tensor})[0]
+
+
+def decode_predictions_np(logits, idx_to_char):
+    """Greedy CTC untuk keluaran numpy (bentuk logika sama dengan versi torch)."""
+    indices = np.asarray(logits).argmax(axis=2)[0].tolist()
+    decoded, previous = [], -1
+    for index in indices:
+        if index != previous and index != 0:
+            decoded.append(idx_to_char.get(str(index), ""))
+        previous = index
+    return "".join(decoded)
+
+
 def load_model(model_path, vocab_path):
     with open(vocab_path, encoding="utf-8") as file:
         char_to_idx = json.load(file)
     idx_to_char = {str(index): char for char, index in char_to_idx.items()}
+
+    if Path(model_path).suffix.lower() == ".onnx":
+        import onnxruntime as ort
+
+        session = ort.InferenceSession(str(model_path),
+                                       providers=["CPUExecutionProvider"])
+        print(f"Loaded {Path(model_path).name} (onnxruntime, "
+              f"{len(char_to_idx) + 1} kelas)")
+        return ONNXCRNN(session), idx_to_char
+
+    if torch is None:
+        raise RuntimeError(
+            f"{Path(model_path).name} adalah bobot .pth dan torch tidak terpasang. "
+            "Pakai berkas .onnx, atau pasang torch."
+        )
+
     checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
     state_dict = checkpoint["model_state"]
     num_classes = len(char_to_idx) + 1
@@ -191,19 +367,31 @@ def preprocess_crop(image):
 
 
 def recognize(model, idx_to_char, image):
-    """Recognize one preprocessed EasyOCR text-region crop with the CRNN."""
+    """Recognize one preprocessed text-region crop with the CRNN.
+
+    Jalur numpy/onnxruntime dan jalur torch memberi hasil yang sama: nilai piksel
+    dinormalkan dengan (x/127,5 - 1), yaitu ToTensor() + Normalize(0,5; 0,5).
+    """
     gray = preprocess_crop(image)
     prepared = fit_line(gray)
     rgb = cv2.cvtColor(prepared, cv2.COLOR_GRAY2RGB)
-    tensor = transforms.Compose(
-        [
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3),
-        ]
-    )(Image.fromarray(rgb)).unsqueeze(0).to(DEVICE)
+    tensor = (np.asarray(rgb, dtype=np.float32) / 127.5 - 1.0)
+    tensor = np.ascontiguousarray(tensor.transpose(2, 0, 1)[None])
+
+    if isinstance(model, ONNXCRNN):
+        logits = model.logits(tensor)
+        # decode_predictions_beam sudah menangani array numpy (pakai .tolist()).
+        aksara_text = (decode_predictions_beam(logits, idx_to_char)
+                       if BEAM_WIDTH > 0
+                       else decode_predictions_np(logits, idx_to_char))
+        return aksara_text, transliterate(aksara_text)
+
     with torch.inference_mode():
-        prediction = model(tensor)
-    aksara_text = decode_predictions(prediction, idx_to_char)
+        prediction = model(torch.from_numpy(tensor).to(DEVICE))
+    if BEAM_WIDTH > 0:
+        aksara_text = decode_predictions_beam(prediction, idx_to_char)
+    else:
+        aksara_text = decode_predictions(prediction, idx_to_char)
     return aksara_text, transliterate(aksara_text)
 
 
