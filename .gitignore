@@ -13,5 +13,5 @@ models/**/*.json
 .env
 .env.*
 
-# Bobot ONNX juga tidak disimpan di git; diunduh dari HF Hub saat build.
+# Bobot ONNX juga tidak disimpan di git (diunduh dari HF Hub saat build).
 models/**/*.onnx

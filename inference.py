@@ -8,29 +8,14 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from PIL import Image, ImageDraw, ImageFont
+from torchvision import transforms
 
-# PyTorch OPSIONAL. Di dyno 512 MB runtime torch sendiri memakan 400-600 MB, jadi
-# produksi memakai ONNX Runtime (onnxruntime + numpy, puluhan MB). Kalau torch ada
-# (mesin lokal/GPU), jalur .pth tetap tersedia dan dipakai untuk bobot .pth.
-try:
-    import torch
-    from torchvision import transforms
-except ImportError:  # gambar produksi: hanya onnxruntime yang terpasang
-    torch = None
-    transforms = None
 
 IMAGE_HEIGHT = 64
 IMAGE_WIDTH = 512
-
-if torch is not None:
-    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-else:
-    class _DeviceStub:
-        """Pengganti core.DEVICE supaya app.py tidak peduli torch ada atau tidak."""
-        type = "onnx"
-
-    DEVICE = _DeviceStub()
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # CTC decoding. 0 = greedy argmax (the old behaviour), >0 = prefix beam search.
 # Read from the environment so the deployed app can be switched without a code change.
@@ -38,50 +23,48 @@ BEAM_WIDTH = int(os.environ.get("AKSARA_BEAM_WIDTH", "8"))
 BEAM_TOP_CHARS = int(os.environ.get("AKSARA_BEAM_TOP_CHARS", "32"))
 
 
-if torch is not None:
+class HubCRNN(torch.nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.crnn = torch.hub.load("baudm/parseq", "crnn", pretrained=False,
+                                   trust_repo=True)  # torch >= 2.8 asks first
+        in_features = self.crnn.model.rnn[1].linear.in_features
+        self.crnn.model.rnn[1].linear = torch.nn.Linear(in_features, num_classes)
 
-    class HubCRNN(torch.nn.Module):
-        def __init__(self, num_classes):
-            super().__init__()
-            self.crnn = torch.hub.load("baudm/parseq", "crnn", pretrained=False,
-                                       trust_repo=True)  # torch >= 2.8 asks first
-            in_features = self.crnn.model.rnn[1].linear.in_features
-            self.crnn.model.rnn[1].linear = torch.nn.Linear(in_features, num_classes)
-
-        def forward(self, images):
-            features = self.crnn.model.cnn(images)
-            features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
-            features = features.squeeze(2).permute(0, 2, 1)
-            logits = self.crnn.model.rnn(features)
-            return torch.nn.functional.log_softmax(logits, dim=2)
+    def forward(self, images):
+        features = self.crnn.model.cnn(images)
+        features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
+        features = features.squeeze(2).permute(0, 2, 1)
+        logits = self.crnn.model.rnn(features)
+        return torch.nn.functional.log_softmax(logits, dim=2)
 
 
-    # Practical default transliteration for common Javanese Unicode characters.
-    # It is intentionally Latin-only so it can be rendered with ordinary fonts.
-    AKSARA_BASE = {
-        "\ua98f": "ka", "\ua991": "kha", "\ua992": "ga", "\ua993": "gha", "\ua994": "nga",
-        "\ua995": "ca", "\ua996": "cha", "\ua997": "ja", "\ua999": "jha", "\ua99a": "nya",
-        "\ua99b": "ta", "\ua99c": "tha", "\ua99d": "da", "\ua99e": "dha", "\ua99f": "na",
-        "\ua9a0": "ta", "\ua9a1": "tha", "\ua9a2": "da", "\ua9a3": "dha", "\ua9a4": "na",
-        "\ua9a5": "pa", "\ua9a6": "pha", "\ua9a7": "ba", "\ua9a8": "bha", "\ua9a9": "ma",
-        "\ua9aa": "ya", "\ua9ab": "ra", "\ua9ad": "la", "\ua9ae": "wa", "\ua9af": "sha",
-        "\ua9b1": "sa", "\ua9b2": "ha", "\ua984": "a", "\ua986": "i", "\ua988": "u",
-        "\ua98c": "e", "\ua98e": "o",
-    }
+# Practical default transliteration for common Javanese Unicode characters.
+# It is intentionally Latin-only so it can be rendered with ordinary fonts.
+AKSARA_BASE = {
+    "\ua98f": "ka", "\ua991": "kha", "\ua992": "ga", "\ua993": "gha", "\ua994": "nga",
+    "\ua995": "ca", "\ua996": "cha", "\ua997": "ja", "\ua999": "jha", "\ua99a": "nya",
+    "\ua99b": "ta", "\ua99c": "tha", "\ua99d": "da", "\ua99e": "dha", "\ua99f": "na",
+    "\ua9a0": "ta", "\ua9a1": "tha", "\ua9a2": "da", "\ua9a3": "dha", "\ua9a4": "na",
+    "\ua9a5": "pa", "\ua9a6": "pha", "\ua9a7": "ba", "\ua9a8": "bha", "\ua9a9": "ma",
+    "\ua9aa": "ya", "\ua9ab": "ra", "\ua9ad": "la", "\ua9ae": "wa", "\ua9af": "sha",
+    "\ua9b1": "sa", "\ua9b2": "ha", "\ua984": "a", "\ua986": "i", "\ua988": "u",
+    "\ua98c": "e", "\ua98e": "o",
+}
 
-    SANDHANGAN = {
-        "\ua9b6": "i", "\ua9b7": "ii", "\ua9b8": "u", "\ua9b9": "uu", "\ua9ba": "e",
-        "\ua9bb": "ai", "\ua9bc": "\u0259", "\ua9bd": "r", "\ua9be": "ya", "\ua9bf": "ra",
-        "\ua981": "ng", "\ua982": "r", "\ua983": "h", "\ua980": "m",
-    }
+SANDHANGAN = {
+    "\ua9b6": "i", "\ua9b7": "ii", "\ua9b8": "u", "\ua9b9": "uu", "\ua9ba": "e",
+    "\ua9bb": "ai", "\ua9bc": "\u0259", "\ua9bd": "r", "\ua9be": "ya", "\ua9bf": "ra",
+    "\ua981": "ng", "\ua982": "r", "\ua983": "h", "\ua980": "m",
+}
 
-    PANGKON = "\ua9c0"
-    PUNCTUATION = {
-        "\ua9c0": "",
-        "\ua9c8": ",",
-        "\ua9c9": ".",
-        "\ua9c7": ":",
-    }
+PANGKON = "\ua9c0"
+PUNCTUATION = {
+    "\ua9c0": "",
+    "\ua9c8": ",",
+    "\ua9c9": ".",
+    "\ua9c7": ":",
+}
 
 
 def transliterate(text):
@@ -247,37 +230,35 @@ def decode_predictions_beam(predictions, idx_to_char, beam_width=None,
     return "".join(idx_to_char.get(str(index), "") for index in best[0])
 
 
-if torch is not None:
+class SimpleCustomCRNN(torch.nn.Module):
+    """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
 
-    class SimpleCustomCRNN(torch.nn.Module):
-        """Baseline v6.4: CNN 4 lapis + BiLSTM 2 lapis + CTC, dilatih dari nol.
+    Ini model pembanding pada notebook v6.4 (bukan PARSeq). Lebar BiLSTM-nya
+    dibaca dari checkpoint, jadi arsitekturnya tidak perlu ditulis ulang di sini.
+    """
 
-        Ini model pembanding pada notebook v6.4 (bukan PARSeq). Lebar BiLSTM-nya
-        dibaca dari checkpoint, jadi arsitekturnya tidak perlu ditulis ulang di sini.
-        """
+    def __init__(self, num_classes, hidden_size=465):
+        super().__init__()
+        self.cnn = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.BatchNorm2d(32),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+            torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.BatchNorm2d(64),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
+            torch.nn.Conv2d(64, 128, 3, padding=1), torch.nn.BatchNorm2d(128),
+            torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d((2, 1), (2, 1)),
+            torch.nn.Conv2d(128, 256, 3, padding=1), torch.nn.BatchNorm2d(256),
+            torch.nn.ReLU(inplace=True),
+        )
+        self.rnn = torch.nn.LSTM(256, hidden_size, num_layers=2,
+                                 bidirectional=True, batch_first=True, dropout=0.1)
+        self.fc = torch.nn.Linear(hidden_size * 2, num_classes)
 
-        def __init__(self, num_classes, hidden_size=465):
-            super().__init__()
-            self.cnn = torch.nn.Sequential(
-                torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.BatchNorm2d(32),
-                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
-                torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.BatchNorm2d(64),
-                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d(2, 2),
-                torch.nn.Conv2d(64, 128, 3, padding=1), torch.nn.BatchNorm2d(128),
-                torch.nn.ReLU(inplace=True), torch.nn.MaxPool2d((2, 1), (2, 1)),
-                torch.nn.Conv2d(128, 256, 3, padding=1), torch.nn.BatchNorm2d(256),
-                torch.nn.ReLU(inplace=True),
-            )
-            self.rnn = torch.nn.LSTM(256, hidden_size, num_layers=2,
-                                     bidirectional=True, batch_first=True, dropout=0.1)
-            self.fc = torch.nn.Linear(hidden_size * 2, num_classes)
-
-        def forward(self, images):
-            features = self.cnn(images)
-            features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
-            features = features.squeeze(2).permute(0, 2, 1)
-            sequence, _ = self.rnn(features)
-            return torch.nn.functional.log_softmax(self.fc(sequence), dim=2)
+    def forward(self, images):
+        features = self.cnn(images)
+        features = torch.nn.functional.adaptive_avg_pool2d(features, (1, None))
+        features = features.squeeze(2).permute(0, 2, 1)
+        sequence, _ = self.rnn(features)
+        return torch.nn.functional.log_softmax(self.fc(sequence), dim=2)
 
 
 def detect_architecture(state_dict):
@@ -293,52 +274,10 @@ def detect_architecture(state_dict):
     )
 
 
-class ONNXCRNN:
-    """Pembungkus onnxruntime; antarmukanya dibuat mirip model torch.
-
-    Dipakai produksi: tidak mengimpor torch sama sekali, jadi proses hanya memuat
-    onnxruntime (puluhan MB) alih-alih runtime torch (ratusan MB).
-    """
-
-    def __init__(self, session):
-        self.session = session
-        self.input_name = session.get_inputs()[0].name
-
-    def logits(self, tensor):
-        return self.session.run(None, {self.input_name: tensor})[0]
-
-
-def decode_predictions_np(logits, idx_to_char):
-    """Greedy CTC untuk keluaran numpy (bentuk logika sama dengan versi torch)."""
-    indices = np.asarray(logits).argmax(axis=2)[0].tolist()
-    decoded, previous = [], -1
-    for index in indices:
-        if index != previous and index != 0:
-            decoded.append(idx_to_char.get(str(index), ""))
-        previous = index
-    return "".join(decoded)
-
-
 def load_model(model_path, vocab_path):
     with open(vocab_path, encoding="utf-8") as file:
         char_to_idx = json.load(file)
     idx_to_char = {str(index): char for char, index in char_to_idx.items()}
-
-    if Path(model_path).suffix.lower() == ".onnx":
-        import onnxruntime as ort
-
-        session = ort.InferenceSession(str(model_path),
-                                       providers=["CPUExecutionProvider"])
-        print(f"Loaded {Path(model_path).name} (onnxruntime, "
-              f"{len(char_to_idx) + 1} kelas)")
-        return ONNXCRNN(session), idx_to_char
-
-    if torch is None:
-        raise RuntimeError(
-            f"{Path(model_path).name} adalah bobot .pth dan torch tidak terpasang. "
-            "Pakai berkas .onnx, atau pasang torch."
-        )
-
     checkpoint = torch.load(model_path, map_location=DEVICE, weights_only=False)
     state_dict = checkpoint["model_state"]
     num_classes = len(char_to_idx) + 1
@@ -367,27 +306,18 @@ def preprocess_crop(image):
 
 
 def recognize(model, idx_to_char, image):
-    """Recognize one preprocessed text-region crop with the CRNN.
-
-    Jalur numpy/onnxruntime dan jalur torch memberi hasil yang sama: nilai piksel
-    dinormalkan dengan (x/127,5 - 1), yaitu ToTensor() + Normalize(0,5; 0,5).
-    """
+    """Recognize one preprocessed EasyOCR text-region crop with the CRNN."""
     gray = preprocess_crop(image)
     prepared = fit_line(gray)
     rgb = cv2.cvtColor(prepared, cv2.COLOR_GRAY2RGB)
-    tensor = (np.asarray(rgb, dtype=np.float32) / 127.5 - 1.0)
-    tensor = np.ascontiguousarray(tensor.transpose(2, 0, 1)[None])
-
-    if isinstance(model, ONNXCRNN):
-        logits = model.logits(tensor)
-        # decode_predictions_beam sudah menangani array numpy (pakai .tolist()).
-        aksara_text = (decode_predictions_beam(logits, idx_to_char)
-                       if BEAM_WIDTH > 0
-                       else decode_predictions_np(logits, idx_to_char))
-        return aksara_text, transliterate(aksara_text)
-
+    tensor = transforms.Compose(
+        [
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5] * 3, std=[0.5] * 3),
+        ]
+    )(Image.fromarray(rgb)).unsqueeze(0).to(DEVICE)
     with torch.inference_mode():
-        prediction = model(torch.from_numpy(tensor).to(DEVICE))
+        prediction = model(tensor)
     if BEAM_WIDTH > 0:
         aksara_text = decode_predictions_beam(prediction, idx_to_char)
     else:

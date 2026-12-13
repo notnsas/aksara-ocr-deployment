@@ -71,33 +71,6 @@ The image box accepts three sources: **upload**, **clipboard paste**, and **webc
 (a photo taken in the browser on desktop or phone). All three arrive as the same numpy
 array, so the pipeline afterwards is identical.
 
-## Input: unggah, tempel, kamera, dan crop manual
-
-Kotak masukan sekarang `gr.ImageEditor`:
-
-- **Kamera (ponsel/desktop)** - foto langsung. Cermin webcam dimatikan
-  (`WebcamOptions(mirror_webcam=False)`) karena aksara yang dicerminkan bukan
-  aksara, dan orientasi EXIF dari kamera ponsel diterapkan lewat
-  `ImageOps.exif_transpose()` sebelum diproses. Tanpa dua hal itu, foto ponsel
-  tampil miring atau terbalik.
-- **Crop manual** - tarik kotak pada gambar (brush/eraser/layer dimatikan, jadi
-  yang tersedia hanya crop). Hasil crop yang dipakai, bukan gambar aslinya.
-
-## Inferensi: ONNX Runtime, bukan PyTorch
-
-Image produksi **tidak memasang PyTorch**. Alasan: `import torch` saja memakan
-400-600 MB RAM, sedangkan bobot model hanya ~33 MB - itu penyebab OOM/R14 di
-instance kecil. Model yang sama diekspor ke ONNX (fp32 dan int8) dan dijalankan
-`onnxruntime`, yang hemat puluhan MB.
-
-| berkas | ukuran | catatan |
-|---|---|---|
-| `best_main_v6_4_1.onnx` | 33 MB | default, keluaran sama dengan `.pth` |
-| `best_main_v6_4_1_int8.onnx` | 8.4 MB | kuantisasi INT8, ~97% baris identik |
-
-Jalur `.pth` tetap ada kalau torch terpasang (mesin lokal/GPU); pemilihan
-otomatis dari ekstensi berkas.
-
 ## Modes
 
 - **Auto** — line detection, then recognition per line.
