@@ -39,42 +39,24 @@ import inference as core  # noqa: E402  (shared model/decode/transliteration hel
 HF_REPO_ID = "Hamusssss12/hanacaraka-parseq-v3.3"      # aset v3.3.1
 HF_REPO_ID_V6_4 = "Hamusssss12/aksara-ocr-v6-4"        # aset v6.4
 
-V6_4_DIR = ROOT / "models" / "models_v6_4"
 V6_4_1_DIR = ROOT / "models" / "models_v6_4_1"
-DEFAULT_MODEL = V6_4_1_DIR / "best_main_v6_4_1.pth"     # v6.4.1 (PARSeq + aug)
+DEFAULT_MODEL = V6_4_1_DIR / "best_main_v6_4_1.pth"
 DEFAULT_VOCAB = V6_4_1_DIR / "vocab_v6_4_1.json"
 
 # Label yang muncul di dropdown model.
 MODEL_LABELS = {
-    "best_main_v6_4_1.pth": "v6.4.1 finetuned - PARSeq + aug kuat (val CER 0.0861)",
-    "best_baseline_v6_4_1.pth": "v6.4.1 base - CNN+BiLSTM dari nol, aug kuat "
+    "best_main_v6_4_1.pth": "Finetuned - PARSeq + aug kuat (val CER 0.0861)",
+    "best_baseline_v6_4_1.pth": "Base - CNN+BiLSTM dari nol, aug kuat "
                                 "(val CER 0.1021)",
-    "best_main_v6_4.pth": "v6.4 finetuned - PARSeq pra-latih "
-                          "(val CER 0.0948 | test CER 0.1323)",
-    "best_baseline_v6_4.pth": "v6.4 base - CNN+BiLSTM dari nol "
-                              "(val CER 0.1098 | test CER 0.1523)",
-    "best_aksara_jawa_v5.pth": "v5 - korpus sintetis 60k teks nyata (val CER 0.0404)",
-    "best_aksara_jawa_v3.3.1.pth": "v3.3.1 - pipeline lama (val CER 0.1585)",
 }
 
 # (berkas lokal, repo HF, nama berkas di repo, ukuran minimum yang wajar)
 HF_ASSETS = [
-    # Path lokal ditulis eksplisit per model. Sebelumnya entri v6.4 memakai
-    # DEFAULT_MODEL, sehingga saat default dipindah ke v6.4.1 entri lama ikut
-    # tertimpa: bobot v6.4 tidak pernah diunduh dan modelnya hilang dari dropdown.
     (V6_4_1_DIR / "best_main_v6_4_1.pth", HF_REPO_ID_V6_4,
      "best_main_v6_4_1.pth", 10_000),
     (V6_4_1_DIR / "vocab_v6_4_1.json", HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
     (V6_4_1_DIR / "best_baseline_v6_4_1.pth", HF_REPO_ID_V6_4,
      "best_baseline_v6_4_1.pth", 10_000),
-    (V6_4_DIR / "best_main_v6_4.pth", HF_REPO_ID_V6_4, "best_main_v6_4.pth", 10_000),
-    (V6_4_DIR / "vocab_v6_4.json", HF_REPO_ID_V6_4, "vocab_v6_4.json", 200),
-    (V6_4_DIR / "best_baseline_v6_4.pth", HF_REPO_ID_V6_4,
-     "best_baseline_v6_4.pth", 10_000),
-    (ROOT / "models" / "models_v3.3.1" / "best_aksara_jawa_v3.3.1.pth",
-     HF_REPO_ID, "best_aksara_jawa_v3.3.1.pth", 10_000),
-    (ROOT / "models" / "models_v3.3.1" / "vocab_v3.3.1.json",
-     HF_REPO_ID, "vocab_v3.3.1.json", 200),
 ]
 
 # Memory guards: big scans make the EasyOCR detector allocate several GB.
