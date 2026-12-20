@@ -36,6 +36,8 @@ jobs:
 
       - name: Build image
         if: steps.gate.outputs.skip == 'false'
+        env:
+          DOCKER_BUILDKIT: 0
         run: docker build -t registry.heroku.com/${{ env.HEROKU_APP }}/web .
 
       - name: Push image
