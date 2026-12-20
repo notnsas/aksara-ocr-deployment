@@ -361,11 +361,12 @@ def _webcam_kwargs():
     jadi argumennya hanya dikirim kalau tersedia.
     """
     if hasattr(gr, "WebcamOptions"):
-        try:
-            return {"webcam_options": gr.WebcamOptions(mirror_webcam=False)}
-        except Exception:
-            return {}
-    return {}
+        for kw in ({"mirror": False}, {"mirror_webcam": False}):
+            try:
+                return {"webcam_options": gr.WebcamOptions(**kw)}
+            except TypeError:
+                continue
+    return {"mirror_webcam": False}
 
 
 def build_ui(model_path, vocab_path):
