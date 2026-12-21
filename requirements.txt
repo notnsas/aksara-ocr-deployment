@@ -24,3 +24,4 @@ numpy<2.3
 opencv-python-headless
 Pillow
 easyocr==1.7.2
+onnxruntime

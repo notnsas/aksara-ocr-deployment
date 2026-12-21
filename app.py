@@ -42,6 +42,7 @@ HF_REPO_ID_V6_4 = "Hamusssss12/aksara-ocr-v6-4"        # aset v6.4
 V6_4_1_DIR = ROOT / "models" / "models_v6_4_1"
 DEFAULT_MODEL = V6_4_1_DIR / "best_main_v6_4_1.pth"
 DEFAULT_VOCAB = V6_4_1_DIR / "vocab_v6_4_1.json"
+BBOX_ONNX_PATH = ROOT / "models" / "bbox_best.onnx"
 
 # Label yang muncul di dropdown model.
 MODEL_LABELS = {
@@ -57,6 +58,7 @@ HF_ASSETS = [
     (V6_4_1_DIR / "vocab_v6_4_1.json", HF_REPO_ID_V6_4, "vocab_v6_4_1.json", 200),
     (V6_4_1_DIR / "best_baseline_v6_4_1.pth", HF_REPO_ID_V6_4,
      "best_baseline_v6_4_1.pth", 10_000),
+    (BBOX_ONNX_PATH, HF_REPO_ID_V6_4, "bbox_best.onnx", 1_000_000),
 ]
 
 # Memory guards: big scans make the EasyOCR detector allocate several GB.
@@ -64,7 +66,7 @@ MAX_SIDE_DEFAULT = 1280
 MAX_REGIONS = 80
 
 LOCK = threading.Lock()
-_STATE = {"models": {}, "reader": None, "reader_key": None}
+_STATE = {"models": {}, "reader": None, "reader_key": None, "bbox_session": None}
 
 
 def ensure_hf_assets(model_path: Path = None, vocab_path: Path = None):
@@ -149,6 +151,149 @@ def get_reader(gpu):
             _STATE["reader"] = easyocr.Reader(["en"], gpu=key, verbose=False)
             _STATE["reader_key"] = key
         return _STATE["reader"]
+
+
+def get_bbox_session():
+    """YOLOv8n ONNX text-line detector, cached once."""
+    with LOCK:
+        if _STATE["bbox_session"] is None:
+            import onnxruntime as ort
+            _STATE["bbox_session"] = ort.InferenceSession(
+                str(BBOX_ONNX_PATH), providers=["CPUExecutionProvider"]
+            )
+        return _STATE["bbox_session"]
+
+
+def _box_iou(first, second):
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    inter = max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(0.0, min(ay2, by2) - max(ay1, by1))
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _dedupe_boxes(boxes, confidences, iou_threshold=0.25, h_overlap=0.80, center_factor=0.75):
+    kept = []
+    for index in sorted(range(len(boxes)), key=lambda i: confidences[i], reverse=True):
+        cand = boxes[index]
+        cand_w, cand_h = cand[2] - cand[0], cand[3] - cand[1]
+        duplicate = False
+        for kept_idx in kept:
+            other = boxes[kept_idx]
+            other_w, other_h = other[2] - other[0], other[3] - other[1]
+            if min(cand_w, other_w) <= 0 or min(cand_h, other_h) <= 0:
+                continue
+            horizontal = (min(cand[2], other[2]) - max(cand[0], other[0])) / min(cand_w, other_w)
+            vertical = (min(cand[3], other[3]) - max(cand[1], other[1])) / min(cand_h, other_h)
+            if (cand_w >= cand_h) and (other_w >= other_h):
+                center_dist = abs((cand[1] + cand[3]) / 2 - (other[1] + other[3]) / 2)
+                same_axis = horizontal >= 0.90 and center_dist <= center_factor * min(cand_h, other_h)
+            elif (cand_w < cand_h) and (other_w < other_h):
+                center_dist = abs((cand[0] + cand[2]) / 2 - (other[0] + other[2]) / 2)
+                same_axis = vertical >= 0.90 and center_dist <= center_factor * min(cand_w, other_w)
+            else:
+                same_axis = False
+            if same_axis or (horizontal >= h_overlap and _box_iou(cand, other) >= iou_threshold):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(index)
+    return [(boxes[i], confidences[i]) for i in kept]
+
+
+def _merge_line_boxes(boxes_with_conf, image_width, image_height, overlap=0.55, gap_ratio=0.30):
+    def _merge_group(items, same_axis, gap_ok):
+        merged = [(list(b), c) for b, c in items]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(merged)):
+                for j in range(i + 1, len(merged)):
+                    (a, ca), (b, cb) = merged[i], merged[j]
+                    if not same_axis(a, b) or not gap_ok(a, b):
+                        continue
+                    merged[i] = (
+                        [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])],
+                        max(ca, cb),
+                    )
+                    merged.pop(j)
+                    changed = True
+                    break
+                if changed:
+                    break
+        return merged
+
+    horiz = [(b, c) for b, c in boxes_with_conf if (b[2] - b[0]) >= (b[3] - b[1])]
+    vert = [(b, c) for b, c in boxes_with_conf if (b[2] - b[0]) < (b[3] - b[1])]
+    same_row = lambda a, b: min(a[3] - a[1], b[3] - b[1]) > 0 and (min(a[3], b[3]) - max(a[1], b[1])) / min(a[3] - a[1], b[3] - b[1]) >= overlap
+    row_gap = lambda a, b: max(a[0], b[0]) - min(a[2], b[2]) <= gap_ratio * image_width
+    same_col = lambda a, b: min(a[2] - a[0], b[2] - b[0]) > 0 and (min(a[2], b[2]) - max(a[0], b[0])) / min(a[2] - a[0], b[2] - b[0]) >= overlap
+    col_gap = lambda a, b: max(a[1], b[1]) - min(a[3], b[3]) <= gap_ratio * image_height
+    return _merge_group(horiz, same_row, row_gap) + _merge_group(vert, same_col, col_gap)
+
+
+def _drop_edge_slivers(boxes_with_conf, image_width, image_height, edge_px=3, min_ratio=0.10):
+    kept = []
+    for box, conf in boxes_with_conf:
+        w, h = box[2] - box[0], box[3] - box[1]
+        if w >= h:
+            is_sliver = (box[1] <= edge_px or box[3] >= image_height - edge_px) and h < min_ratio * image_height
+        else:
+            is_sliver = (box[0] <= edge_px or box[2] >= image_width - edge_px) and w < min_ratio * image_width
+        if not is_sliver:
+            kept.append((box, conf))
+    return kept
+
+
+def detect_lines_yolo_onnx(rgb, min_confidence=0.25, imgsz=640, iou_nms=0.45):
+    """Detect text-line bounding boxes using the lightweight YOLOv8n ONNX model."""
+    h, w = rgb.shape[:2]
+    scale = min(imgsz / w, imgsz / h)
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    dw, dh = (imgsz - nw) / 2.0, (imgsz - nh) / 2.0
+    resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.full((imgsz, imgsz, 3), 114, dtype=np.uint8)
+    top, left = int(round(dh - 0.1)), int(round(dw - 0.1))
+    canvas[top:top + nh, left:left + nw] = resized
+
+    tensor = canvas.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+    sess = get_bbox_session()
+    preds = sess.run(None, {sess.get_inputs()[0].name: tensor})[0][0].T
+    conf_thresh = max(0.05, float(min_confidence))
+    preds = preds[preds[:, 4] >= conf_thresh]
+    if len(preds) == 0:
+        return []
+
+    cx, cy, bw, bh, scores = preds[:, 0], preds[:, 1], preds[:, 2], preds[:, 3], preds[:, 4]
+    xywh_nms = np.stack([cx - bw / 2, cy - bh / 2, bw, bh], axis=1).tolist()
+    indices = cv2.dnn.NMSBoxes(xywh_nms, scores.tolist(), conf_thresh, iou_nms)
+    if len(indices) == 0:
+        return []
+
+    raw_boxes, raw_confs = [], []
+    for idx in np.asarray(indices).flatten():
+        x1 = max(0.0, min(float(w), (cx[idx] - bw[idx] / 2 - left) / scale))
+        y1 = max(0.0, min(float(h), (cy[idx] - bh[idx] / 2 - top) / scale))
+        x2 = max(0.0, min(float(w), (cx[idx] + bw[idx] / 2 - left) / scale))
+        y2 = max(0.0, min(float(h), (cy[idx] + bh[idx] / 2 - top) / scale))
+        if x2 > x1 and y2 > y1:
+            raw_boxes.append([x1, y1, x2, y2])
+            raw_confs.append(float(scores[idx]))
+
+    items = _dedupe_boxes(raw_boxes, raw_confs)
+    items = _merge_line_boxes(items, w, h)
+    items = _drop_edge_slivers(items, w, h)
+    regions = [
+        {
+            "x0": int(round(box[0])),
+            "y0": int(round(box[1])),
+            "x1": int(round(box[2])),
+            "y1": int(round(box[3])),
+            "confidence": float(conf),
+        }
+        for box, conf in items
+    ]
+    return sorted(regions, key=lambda r: (r["y0"], r["x0"]))[:MAX_REGIONS]
 
 
 def crop_with_padding(image, x0, y0, x1, y1):
@@ -277,7 +422,13 @@ def run_ocr(image, mode, min_confidence, max_side, detector_on_cpu,
         )
     height, width = rgb.shape[:2]
 
-    if mode.startswith("Auto"):
+    if mode.startswith("Auto (YOLOv8n"):
+        regions = detect_lines_yolo_onnx(rgb, min_confidence=min_confidence)
+        source = "YOLOv8n ONNX bbox detection"
+        if not regions:
+            regions = [{"x0": 0, "y0": 0, "x1": width, "y1": height, "confidence": 1.0}]
+            source = "no region found -> whole image as one line"
+    elif mode.startswith("Auto"):
         reader = get_reader(not detector_on_cpu and torch.cuda.is_available())
         detections = reader.readtext(
             cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
@@ -404,14 +555,17 @@ def build_ui(model_path, vocab_path):
                     height=320,
                 )
                 mode = gr.Radio(
-                    choices=["Auto (EasyOCR detector)", "Projection split", "Whole image (single line)"],
-                    value="Projection split",
+                    choices=[
+                        "Auto (YOLOv8n bbox)",
+                        "Projection split",
+                        "Auto (EasyOCR detector)",
+                        "Whole image (single line)",
+                    ],
+                    value="Auto (YOLOv8n bbox)",
                     label="Line segmentation",
-                    info="Default 'Projection split' = OpenCV ink profile, no extra model; "
-                         "the 512 MB dyno cannot hold EasyOCR and PARSeq together. "
-                         "'Auto (EasyOCR)' still works but loads ~200 MB and may "
-                         "exceed the memory quota. Use 'Whole image' when you "
-                         "already crop one line.",
+                    info="Default 'Auto (YOLOv8n bbox)' = lightweight ONNX text-line "
+                         "detector (~12 MB). 'Projection split' = OpenCV ink profile. "
+                         "'Auto (EasyOCR)' loads ~200 MB and may exceed 512 MB dyno quota.",
                 )
                 min_conf = gr.Slider(
                     0.0, 0.95, value=0.30, step=0.05,
